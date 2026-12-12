@@ -6,10 +6,36 @@ echo "3----------------------------------------------------------------"
 ./utils/patches.py apply build/src patches
 echo "4----------------------------------------------------------------"
 ./utils/domain_substitution.py apply -r domain_regex.list -f domain_substitution.list -c build/domsubcache.tar.gz build/src
+
+# Chromium >= 157 runs every gn exec_script and every ninja python action through the
+# hermetic CPython3 in //third_party/cpython3/host. That directory is a CIPD package
+# (DEPS), so it does not exist in the -lite tarball we unpack and gn gen dies with
+# "concurrent_links.gni: Script returned non-zero exit code ... Returned 127".
+# Use the system interpreter; -N keeps this idempotent across rebuilds.
+# patch's -d applies to the patch file as well as the target, so cd instead: the
+# ../../ path matches the other patch invocations at the bottom of this script.
+( cd build/src && patch -p1 -N -i ../../buildScript/ungoogled-chromium-debian-main/patches/hermetic_python.patch ) \
+  || grep -q 'script_executable = "python3"' build/src/.gn \
+  || { echo "ERROR: .gn not patched - upstream changed script_executable, update patches/hermetic_python.patch"; exit 1; }
+mkdir -p build/src/third_party/cpython3/host/bin
+ln -sfn "$(command -v python3)" build/src/third_party/cpython3/host/bin/python3
+
 echo "5----------------------------------------------------------------"
 mkdir -p build/src/out/Default
 pushd build/src
-./tools/gn/bootstrap/bootstrap.py --skip-generate-buildfiles -j4 -o out/Default/
+# tools/gn/build/gen.py (Chromium 159+) installs pinned toolchain packages through cipd,
+# which this image does not ship: "pinned.py: cipd executable not found in PATH" -> no
+# out/Default/gn, and stage 5 then fails with "No such file or directory".
+# Scoped to a subshell so depot_tools' gn/ninja/python shims never leak into the build.
+if ! command -v cipd >/dev/null 2>&1; then
+  [ -d "$WORKSPACE/depot_tools" ] || \
+    git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$WORKSPACE/depot_tools"
+fi
+( export PATH="$WORKSPACE/depot_tools:$PATH"
+  [ -x "$WORKSPACE/depot_tools/.cipd_bin/cipd" ] || python3 "$WORKSPACE/depot_tools/bootstrap/bootstrap.py"
+  ./tools/gn/bootstrap/bootstrap.py --skip-generate-buildfiles -j4 -o out/Default/ )
+[ -x "$WORKSPACE/build/src/out/Default/gn" ] || \
+  { echo "ERROR: gn bootstrap produced no out/Default/gn"; exit 1; }
 
 pushd $WORKSPACE/build/src/build/linux/sysroot_scripts
 python3 -m venv .venv

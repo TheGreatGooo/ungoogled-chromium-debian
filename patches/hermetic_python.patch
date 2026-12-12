@@ -1,0 +1,25 @@
+Use the system python3 instead of Chromium's hermetic CPython3 interpreter.
+
+//third_party/cpython3/host is a CIPD package (DEPS entry
+infra/3pp/tools/cpython3/<platform>), so it is not part of
+chromium-<ver>-lite.tar.xz and prune_binaries.py lists it as expected absent.
+Without this patch .gn points gn, and every ninja action that runs a python
+script, at an interpreter that does not exist in this tree:
+
+    gn gen out/Default
+    ERROR at //build/toolchain/concurrent_links.gni:155:19: Script returned non-zero exit code.
+    Command: .../third_party/cpython3/host/bin/python3 ... Returned 127
+
+Same change as ungoogled-chromium-archlinux chromium-153-hermetic-python.patch,
+the FreeBSD www/ungoogled-chromium port and the Fedora chromium spec.
+--- a/.gn
++++ b/.gn
+@@ -12,7 +12,7 @@
+ buildconfig = "//build/config/BUILDCONFIG.gn"
+ 
+ # The hermetic Python interpreter to use by default.
+-script_executable = "//third_party/cpython3/host/bin/python3"
++script_executable = "python3"
+ 
+ # These arguments override the default values for items in a declare_args
+ # block. "gn args" in turn can override these.
