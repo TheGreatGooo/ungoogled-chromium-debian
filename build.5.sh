@@ -8,4 +8,8 @@ export NM=$CLANG_PATH/llvm-nm
 cat "flags.gn" "buildScript/ungoogled-chromium-debian-main/args.gn" | tee "build/src/out/Default/args.gn"
 cd build/src
 echo "9----------------------------------------------------------------"
-./out/Default/gn gen out/Default --fail-on-unused-args
+# Stage 2 bootstraps gn into out/Default; a CIPD-provided tree has it in buildtools/linux64.
+GN="${GN:-out/Default/gn}"
+[ -x "$GN" ] || GN=buildtools/linux64/gn
+[ -x "$GN" ] || { echo "ERROR: no gn found (looked for out/Default/gn and buildtools/linux64/gn) - stage 2 gn bootstrap failed"; exit 1; }
+"$GN" gen out/Default --fail-on-unused-args
