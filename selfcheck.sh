@@ -58,22 +58,46 @@ rm -rf "$ws"
 echo "ok: stage-5 picks out/Default/gn, falls back to buildtools/linux64/gn, fails when absent"
 
 # --- 5. build.2.sh cipd + gn bootstrap block --------------------------------
-# Ungoogled-2 #123: depot_tools' bootstrap/bootstrap.py needs --bootstrap-name (it installs
-# depot_tools' own python), so cipd never appeared and the gn bootstrap never ran.
-block=$(sed -n '/^if ! command -v cipd/,/produced no out\/Default\/gn/p' "$REPO/build.2.sh")
+# Ungoogled-2 #123: depot_tools' bootstrap/bootstrap.py needs --bootstrap-name, so cipd never
+# appeared. Ungoogled-2 #125: with depot_tools on PATH, bootstrap.py used depot_tools' ninja shim,
+# which wants depot_tools' bundled python -> "python3_bin_reldir.txt not found". Only cipd may be
+# on PATH.
+block=$(sed -n '/^DEPOT="\$WORKSPACE\/depot_tools"/,/produced no out\/Default\/gn/p' "$REPO/build.2.sh")
 [ -n "$block" ] || fail "could not extract the cipd/gn block from build.2.sh"
-grep -q 'DEPOT_TOOLS_UPDATE=0' "$REPO/build.2.sh" || fail "DEPOT_TOOLS_UPDATE=0 missing"
 grep -qE 'python3 +"?\$?\{?WORKSPACE\}?/depot_tools/bootstrap/bootstrap\.py' "$REPO/build.2.sh" \
   && fail "build.2.sh still calls depot_tools bootstrap/bootstrap.py"
-run_block() { ( cd "$1/build/src" && WORKSPACE="$1" PATH="$1/stub:/usr/bin:/bin" bash -c "set -e; $block" ); }
-ws=$(mktemp -d); mkdir -p "$ws/stub" "$ws/build/src/out/Default" "$ws/build/src/tools/gn/bootstrap"
+grep -qF 'PATH="$CIPD_ONLY:$PATH"' "$REPO/build.2.sh" \
+  || fail "gn bootstrap must run with only the cipd dir on PATH, not all of depot_tools"
+
+mkws() {  # $1 = dir; sets up build/src + a stub bootstrap that records which cipd it saw
+  mkdir -p "$1/build/src/out/Default" "$1/build/src/tools/gn/bootstrap"
+  printf '#!/bin/sh\necho "$(command -v cipd)" > "$WSRECORD"\n%s\n' "$2" > \
+    "$1/build/src/tools/gn/bootstrap/bootstrap.py"
+  chmod +x "$1/build/src/tools/gn/bootstrap/bootstrap.py"
+}
+run_block() { ( cd "$1/build/src" && WORKSPACE="$1" WSRECORD="$1/cipd_used.txt" PATH="$2" bash -c "set -e; $block" ); }
+
+# 5a. cipd already on PATH; gn bootstrap fails -> must fail with a usable error
+ws=$(mktemp -d); mkdir -p "$ws/stub"
 printf '#!/bin/sh\necho "stub cipd $*"\n' > "$ws/stub/cipd"; chmod +x "$ws/stub/cipd"
-printf '#!/bin/sh\nexit 3\n' > "$ws/build/src/tools/gn/bootstrap/bootstrap.py"; chmod +x "$ws/build/src/tools/gn/bootstrap/bootstrap.py"
-out=$(run_block "$ws" 2>&1); rc=$?
+mkws "$ws" 'exit 3'
+out=$(run_block "$ws" "$ws/stub:/usr/bin:/bin" 2>&1); rc=$?
 [ $rc -ne 0 ] || fail "block must fail when the gn bootstrap fails"
 echo "$out" | grep -q 'stage 2 gn bootstrap failed' || fail "block must report a usable error, got: $out"
-printf '#!/bin/sh\ntouch out/Default/gn; chmod +x out/Default/gn\n' > "$ws/build/src/tools/gn/bootstrap/bootstrap.py"
-run_block "$ws" > /dev/null 2>&1 || fail "block must succeed when gn is produced"
+
+# 5b. gn gets produced -> success, and the bootstrap saw cipd through the narrow dir
+mkws "$ws" 'touch out/Default/gn; chmod +x out/Default/gn'
+run_block "$ws" "$ws/stub:/usr/bin:/bin" > /dev/null 2>&1 || fail "block must succeed when gn is produced"
+[ "$(cat "$ws/cipd_used.txt")" = "$ws/.cipd-only/cipd" ] || fail "gn bootstrap used $("$ws/cipd_used.txt") instead of $ws/.cipd-only/cipd"
 rm -rf "$ws"
-echo "ok: stage-2 cipd block fails loudly when gn is not built and passes when it is"
+
+# 5c. no cipd on PATH but a depot_tools checkout with .cipd_client exists -> no network needed
+ws=$(mktemp -d); mkdir -p "$ws/depot_tools"
+printf '#!/bin/sh\necho "stub depot cipd"\n' > "$ws/depot_tools/cipd"; chmod +x "$ws/depot_tools/cipd"
+printf '#!/bin/sh\necho "stub cipd_client $*"\n' > "$ws/depot_tools/.cipd_client"; chmod +x "$ws/depot_tools/.cipd_client"
+mkws "$ws" 'touch out/Default/gn; chmod +x out/Default/gn'
+run_block "$ws" "/usr/bin:/bin" > /dev/null 2>&1 || fail "block must work with depot_tools/.cipd_client and no cipd in PATH"
+[ "$(cat "$ws/cipd_used.txt")" = "$ws/.cipd-only/cipd" ] || fail "block did not link depot_tools/.cipd_client"
+rm -rf "$ws"
+echo "ok: stage-2 cipd block resolves cipd alone, fails loudly when gn is not built"
 echo "PASS"
