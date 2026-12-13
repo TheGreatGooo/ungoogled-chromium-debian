@@ -25,21 +25,36 @@ mkdir -p build/src/out/Default
 pushd build/src
 # tools/gn/build/gen.py (Chromium 159+) installs pinned toolchain packages through cipd, which this
 # image does not ship: "tools/gn/build/pinned.py:88: cipd executable not found in PATH" -> no
-# out/Default/gn. depot_tools' "cipd" is a wrapper that fetches the real client on first use, so
-# having depot_tools on PATH is the whole fix. depot_tools' bootstrap/bootstrap.py only installs
-# depot_tools' bundled python, now requires --bootstrap-name, and is what killed Ungoogled-2 #123
-# ("bootstrap.py: error: the following arguments are required: --bootstrap-name").
-# PATH stays scoped to the subshell so depot_tools' gn/ninja/python shims never leak into the build;
-# DEPOT_TOOLS_UPDATE=0 stops depot_tools rewriting its own checkout mid-build.
+# out/Default/gn. depot_tools provides cipd, but depot_tools on PATH also puts its gn/ninja/python
+# *shims* first, and the ninja shim needs depot_tools' bundled python, which nothing here installs:
+#   python3_bin_reldir.txt not found. need to initialize depot_tools by running gclient,
+#   update_depot_tools or ensure_bootstrap.
+#   CalledProcessError: Command '['ninja', '-C', '.../out/Release/gn_build', 'gn', '-j', '4']'
+#   returned non-zero exit status 1                      <- Ungoogled-2 #125, cipd worked, gn did not
+# So use depot_tools exactly once, to fetch its self-bootstrapping cipd client
+# (depot_tools/.cipd_client), then put ONLY that binary on PATH as "cipd". Verified standalone:
+#   PATH=/usr/bin:/bin depot_tools/.cipd_client version -> cipd 2.10.0 (infra/tools/cipd/linux-amd64)
+# depot_tools' bootstrap/bootstrap.py is not involved either way: it installs depot_tools' bundled
+# python, now requires --bootstrap-name, and is what killed Ungoogled-2 #123.
+DEPOT="$WORKSPACE/depot_tools"
 if ! command -v cipd >/dev/null 2>&1; then
-  [ -d "$WORKSPACE/depot_tools" ] || \
-    git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$WORKSPACE/depot_tools"
+  [ -d "$DEPOT" ] || \
+    git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$DEPOT"
+  DEPOT_TOOLS_UPDATE=0 PATH="$DEPOT:$PATH" cipd version >/dev/null || \
+    { echo "ERROR: could not fetch the cipd client (no network to chrome-infra-packages.appspot.com?)"; exit 1; }
+fi
+CIPD_ONLY="$WORKSPACE/.cipd-only"
+mkdir -p "$CIPD_ONLY"
+if [ -x "$DEPOT/.cipd_client" ]; then
+  ln -sfn "$DEPOT/.cipd_client" "$CIPD_ONLY/cipd"
+else
+  ln -sfn "$(command -v cipd)" "$CIPD_ONLY/cipd"
 fi
 # Explicit "|| exit 1": the stage 2 Jenkins shell step ignores this script's exit status
-# (Ungoogled-2 #122 and #123 both died mid-script and still reported Finished: SUCCESS), so a
+# (Ungoogled-2 #122, #123, #125 all died mid-script and still reported Finished: SUCCESS), so a
 # silent fall-through here would send stage 5 off to look for a gn that was never built.
-( export PATH="$WORKSPACE/depot_tools:$PATH" DEPOT_TOOLS_UPDATE=0
-  cipd version
+( export PATH="$CIPD_ONLY:$PATH"
+  cipd version >/dev/null
   ./tools/gn/bootstrap/bootstrap.py --skip-generate-buildfiles -j4 -o out/Default/ ) \
   || { echo "ERROR: stage 2 gn bootstrap failed - stage 5 will have no gn"; exit 1; }
 [ -x "$WORKSPACE/build/src/out/Default/gn" ] || \
