@@ -38,6 +38,30 @@ for name in ('CRUBIT_GIT', 'ABSEIL_GIT'):
     if not url.startswith('https://github.com/'):
         sys.exit(f'ERROR: {name} does not point at GitHub: {url}')
 PY
+# AddCMakeToPath() (tools/clang/scripts/build.py, reached from build_crubit.py's SetUpBuildTools)
+# fetches cmake from commondatastorage.googleapis.com unless
+# third_party/llvm-build-tools/<cmake-...-linux-x86_64>/bin already exists. That host does not
+# resolve on k8s-chrome-node: Ungoogled-rust #43 got crubit cloned off GitHub, then died at
+# build_crubit.py:491 with
+#   urllib.error.URLError: <urlopen error [Errno -2] Name or service not known>
+# The condition is only os.path.exists(cmake_dir), and the image's own cmake is what build_rust.py
+# used for libxml2 in #42 ("cmake -GNinja -DCMAKE_C_COMPILER=/usr/bin/clang ..."), so point that
+# directory at it rather than downloading a second copy. The expected name is read out of build.py,
+# so a Chromium bump that moves the cmake version keeps working instead of silently re-enabling the
+# download.
+cmake_names=$(sed -n "s/.*zip_name = '\(cmake-[^']*linux-x86_64\)\.tar\.gz'.*/\1/p" tools/clang/scripts/build.py)
+[ -n "$cmake_names" ] || { echo "ERROR: no linux cmake name in tools/clang/scripts/build.py - AddCMakeToPath() would need commondatastorage.googleapis.com, which does not resolve here"; exit 1; }
+system_cmake=$(command -v cmake)
+[ -n "$system_cmake" ] || { echo "ERROR: no cmake on PATH to point at - AddCMakeToPath() would have to download it from commondatastorage.googleapis.com, which does not resolve here"; exit 1; }
+for name in $cmake_names; do
+  dir="third_party/llvm-build-tools/$name/bin"
+  if [ ! -d "$dir" ]; then
+    mkdir -p "$dir"
+    ln -sfn "$system_cmake" "$dir/cmake"
+    echo "AddCMakeToPath(): $dir -> $system_cmake (no download)"
+  fi
+done
+cmake --version | head -1
 # --out-dir: the default is tempfile.TemporaryDirectory(), i.e. abseil's CMake tree on the
 # container's /tmp; on /build it also lets build_crubit_stamp skip an up to date abseil.
 tools/rust/build_crubit.py --out-dir third_party/rust-toolchain-intermediate/crubit-build
