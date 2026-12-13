@@ -145,3 +145,50 @@ python3 -m py_compile tools/rust/build_rust.py tools/rust/build_bindgen.py tools
 # build_bindgen.py stay patched - nothing else patches them, and the ungoogled-llvm job runs build.py
 # straight out of this tarball.
 cp tools/rust/build_rust.py.orig tools/rust/build_rust.py
+# --- DEPS host tools (CIPD) -----------------------------------------------------------------------
+# chromium-<ver>-lite.tar.xz ships no binaries, and every host tool DEPS installs through CIPD is
+# conditioned on non_git_source: gclient would have fetched them, this tarball does not have them, so
+# ninja dies one dependency per 20-minute chain, e.g. Ungoogled-6 #103 (the last stage-5-green run)
+#   ninja: error: '../../third_party/gperf/cipd/bin/gperf', needed by
+#     'gen/third_party/blink/renderer/core/css/parser/at_rule_descriptors.cc', missing and no known
+#     rule to make it
+# Below are the linux-x64 entries of DEPS at 159.0.8154.58 as "target dir|package|version" with
+# ${{platform}} resolved. "bash selfcheck.sh" (section 7) re-checks every pin against DEPS, so a
+# Chromium bump fails there in seconds instead of here after 20 minutes. Left out on purpose:
+#   third_party/jdk/current  - DEPS: "Needed on Linux for use on chromium_presubmit (for checkstyle)"
+#   third_party/cpython3/*   - stage 2 symlinks the system python instead (see the .gn patch above)
+#   third_party/node/*       - stage 4 runs third_party/node/update_node_binaries
+while IFS='|' read -r tool_dir tool_pkg tool_ver; do
+  [ -n "$tool_dir" ] || continue
+  # -root has to be absolute; the .cipd/ state it writes stays inside the tool directory.
+  printf '%s %s\n' "$tool_pkg" "$tool_ver" > "$WORKSPACE/cipd-tool.ensure"
+  "$CIPD_ONLY/cipd" ensure -root "$PWD/$tool_dir" -ensure-file "$WORKSPACE/cipd-tool.ensure" \
+    || echo "WARNING: cipd ensure $tool_pkg -> $tool_dir failed; stage 6 will show whether it was needed"
+done <<TOOLS
+third_party/gperf/cipd|infra/3pp/tools/gperf/linux-amd64|version:3@3.2.chromium.1
+third_party/ninja|infra/3pp/tools/ninja/linux-amd64|version:3@1.12.1.chromium.4
+third_party/siso/cipd|build/siso/linux-amd64|git_revision:59d84e3b054313652b74928f5a9c550f4a951723
+third_party/typescript/linux-amd64/src|chromium/third_party/typescript/linux-amd64|version:2@7.0.2
+TOOLS
+# gperf is not insurance, the blink idl/parser generators run it for `chrome`, so stop here rather
+# than let stage 6 rediscover it. The others above only warn.
+[ -x third_party/gperf/cipd/bin/gperf ] \
+  || { echo "ERROR: no third_party/gperf/cipd/bin/gperf - the -lite tarball has no host tools and cipd could not supply one (no egress to chrome-infra-packages.appspot.com?)"; exit 1; }
+
+
+# --- diagnostics only, nothing here fails the build ---------------------------------------------
+# Prints what the image has, so the answer to "symlink a system tool or fetch the CIPD package?" and
+# stage 6's first error arrive in the same cycle.
+echo "=== stage 2 diagnostics ==="
+sed -n '1,4p' /etc/os-release 2>/dev/null || echo "no /etc/os-release"
+echo "nproc=$(nproc 2>/dev/null) $(grep MemTotal /proc/meminfo 2>/dev/null)"
+df -h /build 2>/dev/null | tail -1
+for tool in gperf ninja java node npx tsc cmake python3 unzip xz patch pigz git clang clang++ lld mold; do
+  printf '%-8s %s\n' "$tool" "$(command -v "$tool" 2>/dev/null || echo MISSING)"
+done
+for dir in third_party/gperf/cipd third_party/ninja third_party/siso/cipd third_party/typescript \
+           third_party/node third_party/node/linux third_party/node/node_modules \
+           third_party/llvm-build Release third_party/rust-toolchain; do
+  printf '%-38s %s\n' "$dir" "$(ls "$dir" 2>/dev/null | head -5 | tr '\n' ' ')"
+  [ -d "$dir" ] || echo "$dir -> absent"
+done

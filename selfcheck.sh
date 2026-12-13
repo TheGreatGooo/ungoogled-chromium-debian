@@ -137,4 +137,23 @@ done
 rm -rf "$ws"
 echo "ok: toolchain patches apply with no rejected or fuzzed hunks to $CHROMIUM_VERSION"
 
-echo "PASS"
+
+# --- 7. CIPD host-tool pins vs DEPS ----------------------------------------
+# build.2.sh installs the DEPS host tools that the -lite tarball does not ship; the pins below are
+# copied out of DEPS by hand, so a Chromium bump has to update them. Fail here (seconds, no build)
+# rather than in stage 6, 20 minutes later, as a missing-tool ninja error.
+d=$(mktemp -d)
+curl -fsS --retry 3 --retry-delay 2 "$GN_URL_BASE/$CHROMIUM_VERSION/DEPS?format=TEXT" | base64 -d > "$d/DEPS" \
+  || fail "could not fetch DEPS at $CHROMIUM_VERSION (network/googlesource)"
+pins=0
+while IFS='|' read -r dir pkg ver; do
+  [ -n "$dir" ] || continue
+  grep -qF "$ver" "$d/DEPS" || fail "$dir: build.2.sh pins $pkg at $ver, DEPS at $CHROMIUM_VERSION does not"
+  grep -qF "${pkg%linux-amd64}" "$d/DEPS" || fail "$dir: build.2.sh installs $pkg, DEPS has no such package"
+  pins=$((pins + 1))
+done < <(sed -n '/^# --- DEPS host tools/,/^TOOLS$/p' "$REPO/build.2.sh" | grep -E '^[a-z_0-9./-]+\|')
+[ "$pins" -ge 4 ] || fail "expected >= 4 host-tool pins in build.2.sh, found $pins"
+rm -rf "$d"
+echo "ok: $pins CIPD host-tool pins match DEPS at $CHROMIUM_VERSION"
+
+echo PASS
