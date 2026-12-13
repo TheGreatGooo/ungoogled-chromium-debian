@@ -318,46 +318,99 @@ grep -qF '2>&1 >/dev/null' "$REPO/build.6.sh" \
 rm -rf "$d9"
 echo "ok: build.6.sh lists every missing build input before building"
 
-# --- 10. the GCS-only dependency libclang (Ungoogled-6 #105) ---------------------------------------
+# --- 10. GCS-only dependencies: libclang and devtools-frontend's node_modules ----------------------
+# Neither has a CIPD package: DEPS declares them as 'dep_type': 'gcs' with condition non_git_source, so
+# gclient downloaded a tarball from a bucket and the -lite archive has none of it. Stage 6 found the
+# first one:
 #   ninja: error: '../../third_party/llvm-libclang/bindings/python/clang/cindex.py', needed by
-#     'gen/v8/metagen/instance-types.h', missing and no known rule to make it
-# Not a CIPD host tool: DEPS fetches it as 'dep_type': 'gcs' from bucket chromium-browser-clang, and the
-# object name is derived from the rust + llvm pins, so build.2.sh must read it out of DEPS. The block is
-# executed against the real DEPS and the download is verified here (HEAD + range + sha256 of a cached
-# copy), because a wrong URL is otherwise a full chain lost in stage 2's own fetch step.
+#     'gen/v8/metagen/instance-types.h', missing and no known rule to make it   (Ungoogled-6 #105)
+# build.2.sh resolves bucket/object/sha256 through gcs_fetch(), so the helper itself is executed here
+# against the two real DEPS files and each resolved object is checked over the network - a wrong URL is
+# otherwise a whole chain lost inside stage 2's own fetch step.
 grep -qF "src/third_party/llvm-libclang" "$REPO/build.2.sh" \
   || fail "build.2.sh must provide third_party/llvm-libclang (v8's metagen edge needs cindex.py)"
+grep -qF "'node_modules'" "$REPO/build.2.sh" \
+  || fail "build.2.sh must provide devtools-frontend's node_modules (same non_git_source GCS gap)"
+grep -qF "'src/buildtools/linux64-format'" "$REPO/build.2.sh" \
+  || fail "build.2.sh must provide buildtools/linux64-format/clang-format (crubit formats every header)"
 grep -qF 'storage.googleapis.com/' "$REPO/build.2.sh" \
-  || fail "build.2.sh must fetch libclang from https://storage.googleapis.com/<bucket>/<object>"
-grep -qF 'sha256sum' "$REPO/build.2.sh" || grep -q 'lc_sha' "$REPO/build.2.sh" \
-  || fail "the libclang tarball must be checked against DEPS' sha256sum"
-lc_block=$(sed -n '/^ \+clang_spec=\$(python3/,/^) || { echo "ERROR: could not read the llvm-libclang GCS/p' "$REPO/build.2.sh")
-[ -n "$lc_block" ] || fail "could not extract the llvm-libclang DEPS block from build.2.sh"
+  || fail "GCS dependencies must be fetched from https://storage.googleapis.com/<bucket>/<object>"
+grep -qF '!= DEPS $sha' "$REPO/build.2.sh" \
+  || fail "gcs_get must verify every GCS object against DEPS' sha256sum before touching the tree"
+gcs_fn=$(sed -n '/^gcs_fetch() {/,/^}$/p' "$REPO/build.2.sh")
+[ -n "$gcs_fn" ] || fail "could not extract gcs_fetch() from build.2.sh"
 d10=$(mktemp -d)
 curl -fsS --retry 3 --retry-delay 2 "$GN_URL_BASE/$CHROMIUM_VERSION/DEPS?format=TEXT" | base64 -d \
   > "$d10/DEPS" || fail "could not fetch Chromium DEPS at $CHROMIUM_VERSION"
-# The block defines clang_spec only - lc_bucket/lc_obj/lc_sha are split out of it by the following
-# lines of build.2.sh, which are reproduced here so the check validates the same values.
-out=$( cd "$d10" && eval "$lc_block" && printf '%s\n' "$clang_spec" ) \
-  || fail "the llvm-libclang DEPS block failed against the real DEPS: $out"
-lc_bucket=${out%%|*}; lc_rest=${out#*|}; lc_obj=${lc_rest%%|*}; lc_sha=${lc_rest##*|}
-case "$lc_bucket" in chromium-browser-clang) ;; *) fail "unexpected libclang bucket '$lc_bucket'" ;; esac
+mkdir -p "$d10/src/third_party/devtools-frontend"
+dtfe_rev=$(sed -n "s/.*'devtools_frontend_revision': '\([0-9a-f]*\)'.*/\1/p" "$d10/DEPS")
+[ -n "$dtfe_rev" ] || fail "no devtools_frontend_revision in Chromium DEPS at $CHROMIUM_VERSION"
+curl -fsS --retry 3 --retry-delay 2 \
+  "https://chromium.googlesource.com/devtools/devtools-frontend/+/$dtfe_rev/DEPS?format=TEXT" | base64 -d \
+  > "$d10/src/third_party/devtools-frontend/DEPS" \
+  || fail "could not fetch devtools-frontend DEPS at $dtfe_rev"
+# Resolves a GCS entry with the real gcs_fetch(), shape-checks it and verifies the object online. The
+# progress lines go to stderr so that $(...) still captures only the bucket|object|sha256 spec.
+check_gcs() {   # check_gcs <file> <key> <needle> <forbidden...>
+  local file=$1 key=$2; shift 2
+  local spec bucket obj sha out code n
+  spec=$( eval "$gcs_fn" && gcs_fetch "$file" "$key" "$@" ) \
+    || fail "gcs_fetch($key) failed against $(basename "$file")"
+  bucket=${spec%%|*}; local rest=${spec#*|}; obj=${rest%%|*}; rest=${rest#*|}
+  sha=${rest%%|*}; out=${rest#*|}
+  [ -n "$bucket" ] && [ -n "$obj" ] && [ ${#sha} -eq 64 ] \
+    || fail "gcs_fetch($key) returned '$spec', expected bucket|object|sha256|output_file"
+  code=$(curl -sIL --retry 3 -o /dev/null -w '%{http_code}' "https://storage.googleapis.com/$bucket/$obj")
+  [ "$code" = 200 ] || fail "https://storage.googleapis.com/$bucket/$obj -> http=$code"
+  n=$(curl -sL --retry 3 -r 0-262143 -o /dev/null -w '%{size_download}' \
+        "https://storage.googleapis.com/$bucket/$obj")
+  [ "$n" -ge 262144 ] || fail "range request for $obj returned $n bytes"
+  # DEPS object names contain a directory ("Linux_x64/rust-libclang-..."), so the cache is flat.
+  local cache="$HOME/.cache/selfcheck/$(printf '%s' "$obj" | tr / _)"
+  if [ -s "$cache" ]; then
+    got=$(sha256sum "$cache" | cut -d' ' -f1)
+    [ "$got" = "$sha" ] || fail "cached $obj sha256 $got != DEPS $sha"
+    echo "ok:   cached $(basename "$obj") matches DEPS sha256" >&2
+  else
+    echo "note: $(basename "$obj") not cached (\$HOME/.cache/selfcheck) - checked http=200 + 256 KB" >&2
+  fi
+  printf '%s\n' "$spec"
+}
+# --forbidden is compared against the VALUES of the condition's == pairs. A substring test cannot work:
+# "mac" also occurs in non_git_source and in chromium-clang-format, "linux" in buildtools/linux64-format.
+grep -qF -- '--forbidden mac,win' "$REPO/build.2.sh" \
+  || fail "gcs_fetch must forbid platform tags with --forbidden, see the note above the gcs_fetch call"
+lc_spec=$(check_gcs "$d10/DEPS" "'src/third_party/llvm-libclang'" 'host_os == "linux"' --forbidden mac,win)
+lc_obj=${lc_spec#*|}; lc_obj=${lc_obj%%|*}
 case "$lc_obj" in Linux_x64/rust-libclang-*.tar.xz) ;; *) fail "unexpected libclang object '$lc_obj'" ;; esac
-code=$(curl -sIL --retry 3 -o /dev/null -w '%{http_code}' "https://storage.googleapis.com/$lc_bucket/$lc_obj")
-[ "$code" = 200 ] || fail "https://storage.googleapis.com/$lc_bucket/$lc_obj -> http=$code"
-# 16 MB of a ~23 MB tarball is enough to prove the object is the real thing and still cheap
-curl -sL --retry 3 -r 0-16777215 -o "$d10/part" "https://storage.googleapis.com/$lc_bucket/$lc_obj"
-[ "$(wc -c < "$d10/part")" -eq 16777216 ] || fail "range request for $lc_obj returned fewer than 16 MB"
-# DEPS object names contain a directory ("Linux_x64/rust-libclang-..."), so the cache is flat.
-lc_cache="$HOME/.cache/selfcheck/$(printf '%s' "$lc_obj" | tr / _)"
-if [ -s "$lc_cache" ]; then
-  got=$(sha256sum "$lc_cache" | cut -d' ' -f1)
-  [ "$got" = "$lc_sha" ] || fail "cached $lc_obj sha256 $got != DEPS $lc_sha"
-  echo "ok: cached libclang tarball matches DEPS sha256"
+nm_spec=$(check_gcs "$d10/src/third_party/devtools-frontend/DEPS" "'node_modules'" '')
+nm_bucket=${nm_spec%%|*}; nm_obj=${nm_spec#*|}; nm_obj=${nm_obj%%|*}
+case "$nm_bucket" in chromium-nodejs) ;; *) fail "unexpected node_modules bucket '$nm_bucket'" ;; esac
+case "$nm_obj" in devtools-frontend/*) ;; *) fail "unexpected node_modules object '$nm_obj'" ;; esac
+
+# clang-format is one FILE, not an archive (output_file: 'clang-format'), and crubit pipes every
+# generated header through it (Ungoogled-6 #106: gen/third_party/crubit/support/rs_std/rs_alloc.h), so
+# gcs_get's install path is exercised end to end here: real spec from the real DEPS, real download into
+# a throwaway "workspacetrue tree", and the binary is then actually executed.
+fmt_spec=$(check_gcs "$d10/DEPS" "'src/buildtools/linux64-format'" 'host_os == "linux"' --forbidden mac,win)
+fmt_out=${fmt_spec##*|}
+[ "$fmt_out" = "clang-format" ] \
+  || fail "clang-format's DEPS output_file is '$fmt_out', not a single file - gcs_get would unpack it"
+fmt_bucket=${fmt_spec%%|*}; fmt_obj=${fmt_spec#*|}; fmt_obj=${fmt_obj%%|*}
+mkdir -p "$d10/workspacetrue"
+if gcs_fn_get=$(sed -n '/^gcs_get() {/,/^}$/p' "$REPO/build.2.sh") && \
+   ( cd "$d10" && WORKSPACE="$d10/workspacetrue" && eval "$gcs_fn" && eval "$gcs_fn_get" \
+     && gcs_get buildtools/linux64-format "$fmt_spec" >/dev/null ); then
+  [ -x "$d10/buildtools/linux64-format/clang-format" ] \
+    || fail "gcs_get did not install an executable buildtools/linux64-format/clang-format"
+  [ "$(wc -c < "$d10/buildtools/linux64-format/clang-format")" -gt 1000000 ] \
+    || fail "installed clang-format is tiny - wrong object?"
+  echo "ok:   gcs_get installs clang-format as one executable file: \
+$("$d10/buildtools/linux64-format/clang-format" --version 2>/dev/null || echo 'did not run on this host')"
 else
-  echo "note: libclang tarball not cached (\$HOME/.cache/selfcheck) - checked http=200 + 16 MB only"
+  fail "gcs_get(buildtools/linux64-format) failed for gs://$fmt_bucket/$fmt_obj"
 fi
 rm -rf "$d10"
-echo "ok: build.2.sh resolves libclang gs://$lc_bucket/$lc_obj ($lc_sha) from DEPS"
+echo "ok: build.2.sh resolves libclang $(basename "$lc_obj"), node_modules $(basename "$nm_obj") and clang-format from DEPS"
 
 echo PASS
