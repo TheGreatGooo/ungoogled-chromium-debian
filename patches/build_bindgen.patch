@@ -7,7 +7,14 @@
      + 'github.com/rust-lang/rust-bindgen'
  )
  
-@@ -90,8 +90,8 @@
+@@ -84,14 +84,14 @@
+     return ncursesw_dir
+ 
+ 
+-def RunCargo(cargo_args):
++def RunCargo(cargo_args, extra_env=None):
+     """Runs `cargo` (see `host_tools.py`) with the settings that bindgen needs.
+ 
      This will `fail_hard` and not return if `cargo` reports problems.
      """
      ncursesw_dir = None
@@ -37,3 +44,31 @@
      # Use the LLVM libs from the rustc build.
      env['LLVM_CONFIG_PATH'] = os.path.join(llvm_dir, 'bin', 'llvm-config')
      if sys.platform == 'win32':
+@@ -120,6 +132,8 @@
+         env['LDFLAGS'] += f' -L{ncursesw_dir}/lib'
+         env['RUSTFLAGS'] += f' -Clink-arg=-L{ncursesw_dir}/lib'
+ 
++    if extra_env:
++        env.update(extra_env)
+     RunHostCargo(cargo_args, env)
+ 
+ 
+@@ -215,7 +229,17 @@
+         for excluded in EXCLUDED_TESTS:
+             test_args.append('--skip')
+             test_args.append(excluded)
+-        RunCargo(test_args)
++        # bindgen-tests/tests/tests.rs reads OUT_DIR at runtime, while cargo documents it as
++        # "(Only set during compilation.)", so the test aborts the suite with
++        #   called `Result::unwrap()` on an `Err` value: NotPresent
++        # (Ungoogled-rust #41, bindgen 73c69d68..., tests.rs:795). Older cargo used to forward
++        # OUT_DIR to the test process as well, which is why the same source line passed in
++        # Ungoogled-rust #38. Hand the suite a directory rather than skipping the test: the
++        # comparison it performs (generated wrap_static_fns.c vs tests/expectations/) is one of
++        # the few checks that the bindgen we ship into third_party/rust-toolchain still works.
++        test_out_dir = os.path.join(build_dir, 'bindgen-test-out')
++        os.makedirs(test_out_dir, exist_ok=True)
++        RunCargo(test_args, {'OUT_DIR': test_out_dir})
+ 
+     return 0
+ 
