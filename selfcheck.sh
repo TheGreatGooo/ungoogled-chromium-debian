@@ -109,6 +109,11 @@ for p in rust_build build_bindgen clang_build; do
   grep -E '^\+.*(qjz9zk|googlesource|commondatastorage)' "$REPO/patches/$p.patch" >/dev/null \
     && fail "$p.patch adds a Google host on a + line"
 done
+# Ungoogled-rust reverts+reapplies rust_build.patch itself, so stage 2 must leave that file pristine
+# with a .orig next to it, while build.py/build_bindgen.py stay patched.
+grep -q 'patch -u -b "$1"' "$REPO/build.2.sh" || fail "build.2.sh must patch with -b (Ungoogled-rust cp's the .orig)"
+grep -q '^cp tools/rust/build_rust.py.orig tools/rust/build_rust.py$' "$REPO/build.2.sh" \
+  || fail "build.2.sh must restore pristine build_rust.py (Ungoogled-rust #39: Reversed patch detected)"
 
 # Do the hunks still apply to what the pipeline builds? Reproduce stage 2's input: the upstream file
 # with googlesource.com substituted the way ungoogled-chromium's domain_regex.list does
