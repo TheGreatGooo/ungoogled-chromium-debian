@@ -18,3 +18,22 @@
  
      llvm_dir = RUST_HOST_LLVM_INSTALL_DIR
  
+@@ -106,6 +106,18 @@
+ 
+     env = GetHostCargoEnv()
+ 
++    # Use the rustfmt that build_rust.py installed next to rustc. host_tools.GetHostCargoEnv sets
++    # RUSTC but leaves PATH alone, and bindgen-tests shells out to `rustfmt` to normalise the
++    # expected output, so the formatting-dependent expectations compare raw text against formatted
++    # text and fail:
++    #   Failed to run rustfmt: No such file or directory (os error 2) (non-fatal, continuing)
++    #   Expected 4-byte pointers for armv7 target, got: pub const PTR_BYTES : u32 = 4 ;
++    #   test result: FAILED. 628 passed; 2 failed          <- Ungoogled-rust #40
++    # (test_wrap_static_fns, test_macro_fallback_cross_target). The values are right, only the
++    # spacing differs, and Ungoogled-rust #38 had no rustfmt problem at all: the June bindgen
++    # revision had no test that needed it.
++    env['PATH'] = os.path.join(RUST_TOOLCHAIN_OUT_DIR, 'bin') + os.pathsep + env['PATH']
++
+     # Use the LLVM libs from the rustc build.
+     env['LLVM_CONFIG_PATH'] = os.path.join(llvm_dir, 'bin', 'llvm-config')
+     if sys.platform == 'win32':
