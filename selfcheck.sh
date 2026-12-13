@@ -7,7 +7,9 @@ GN_URL_BASE="https://chromium.googlesource.com/chromium/src/+/refs/tags"
 fail() { echo "FAIL: $*"; exit 1; }
 
 # --- 1. shell syntax -------------------------------------------------------
-for f in build.2.sh build.5.sh; do bash -n "$REPO/$f" || fail "$f syntax"; done
+for f in build.2.sh build.3.sh build.5.sh build.6.sh build.rust.sh build.llvm.sh; do
+  bash -n "$REPO/$f" || fail "$f syntax"
+done
 
 # --- 2. patch applies to real .gn from 157/158/159 -------------------------
 fetch_gn() {  # $1 = chromium tag, writes $2
@@ -155,5 +157,49 @@ done < <(sed -n '/^# --- DEPS host tools/,/^TOOLS$/p' "$REPO/build.2.sh" | grep 
 [ "$pins" -ge 4 ] || fail "expected >= 4 host-tool pins in build.2.sh, found $pins"
 rm -rf "$d"
 echo "ok: $pins CIPD host-tool pins match DEPS at $CHROMIUM_VERSION"
+
+# --- 8. crubit (Ungoogled-5 #167) -------------------------------------------
+# gn gen reads //build/rust/crubit/BUILD.gn, which uses "$crubit_src_dir/support/rs_std:rs_std_cpp"
+# with crubit_src_dir = "${rust_crubit_root}/lib/third_party/crubit" and rust_crubit_root defaulting
+# to //third_party/rust-toolchain. A toolchain with only rustc + bindgen therefore fails gen with
+# "ERROR at //build/rust/crubit/BUILD.gn:15:5: Unable to load
+#  .../third_party/rust-toolchain/lib/third_party/crubit/support/rs_std/BUILD.gn".
+# Only build_crubit.py's InstallCrubit writes that tree, so build.rust.sh has to run it - and its
+# CRUBIT_GIT/ABSEIL_GIT carry the domain-substituted placeholder host, which build.rust.sh rewrites.
+grep -qF 'tools/rust/build_crubit.py --out-dir' "$REPO/build.rust.sh" \
+  || fail "build.rust.sh must run build_crubit.py, or stage 5 keeps failing at crubit/BUILD.gn"
+block=$(sed -n '/^sed -i \\/,/^PY$/p' "$REPO/build.rust.sh")
+[ -n "$block" ] || fail "could not extract the crubit URL block from build.rust.sh"
+d=$(mktemp -d)
+mkdir -p "$d/tools/rust"
+for f in tools/rust/build_crubit.py tools/rust/update_rust.py; do
+  curl -fsS --retry 3 --retry-delay 2 "$GN_URL_BASE/$CHROMIUM_VERSION/$f?format=TEXT" | base64 -d \
+    > "$d/$f" || fail "could not fetch $f at $CHROMIUM_VERSION (network/googlesource)"
+done
+# build.rust.sh's block works on build/src as cwd, so the file has to sit at tools/rust/... too.
+cp "$d/tools/rust/build_crubit.py" "$d/pristine.py"
+for host in chromium.googlesource.com chromium.9oo91esource.qjz9zk; do
+  # The file stage 2 hands over: upstream's content with domain_regex.list's host rewrite applied.
+  sed "s#chromium\.googlesource\.com#${host}#g" "$d/pristine.py" > "$d/tools/rust/build_crubit.py"
+  out=$( cd "$d" && set -e && eval "$block" 2>&1 ) || fail "crubit URL block failed on $host: $out"
+  for want in CRUBIT_GIT ABSEIL_GIT; do
+    echo "$out" | grep -q "^$want = https://github.com/" \
+      || fail "$want still not on GitHub for the $host spelling: $out"
+  done
+done
+# build_crubit.py clones by CRUBIT_REVISION and by the ABSEIL_VERSION tag; both pins have to exist
+# on GitHub, since that is where the pipeline now clones from.
+crubit_rev=$(sed -n "s/^CRUBIT_REVISION = '\([0-9a-f]*\)'.*/\1/p" "$d/tools/rust/update_rust.py")
+abseil_ver=$(sed -n "s/^ABSEIL_VERSION = '\([^']*\)'.*/\1/p" "$d/tools/rust/build_crubit.py")
+[ -n "$crubit_rev" ] || fail "no CRUBIT_REVISION in update_rust.py at $CHROMIUM_VERSION"
+[ -n "$abseil_ver" ] || fail "no ABSEIL_VERSION in build_crubit.py at $CHROMIUM_VERSION"
+code=$(curl -s -o /dev/null -w '%{http_code}' "https://api.github.com/repos/google/crubit/commits/$crubit_rev")
+[ "$code" = 404 ] && fail "crubit $crubit_rev is not on github.com/google/crubit"
+echo "note: crubit $crubit_rev -> github api http=$code"
+code=$(curl -s -o /dev/null -w '%{http_code}' "https://api.github.com/repos/abseil/abseil-cpp/git/ref/tags/$abseil_ver")
+[ "$code" = 404 ] && fail "abseil $abseil_ver is not a tag on github.com/abseil/abseil-cpp"
+echo "note: abseil $abseil_ver -> github api http=$code"
+rm -rf "$d"
+echo "ok: build.rust.sh builds crubit with both domain_regex spellings and both pins on GitHub"
 
 echo PASS
