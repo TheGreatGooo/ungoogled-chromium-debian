@@ -1,29 +1,13 @@
-@@ -99,7 +99,7 @@
- 
+@@ -137,7 +137,7 @@
  CLANG_SCRIPTS_DIR = os.path.join(CHROMIUM_DIR, 'tools', 'clang', 'scripts')
  
--RUST_GIT_URL = ('https://chromium.9oo91esource.qjz9zk/external/' +
-+RUST_GIT_URL = ('https://' +
-                 'github.com/rust-lang/rust')
+ RUST_GIT_URL = (
+-    'https://chromium.9oo91esource.qjz9zk/external/' + 'github.com/rust-lang/rust'
++    'https://' + 'github.com/rust-lang/rust'
+ )
  
  RUST_SRC_DIR = os.path.join(THIRD_PARTY_DIR, 'rust-src')
-@@ -241,11 +241,11 @@
-     # Pull the stage0 to find the package intended to be used to build this
-     # version of the Rust compiler.
-     STAGE0_JSON_URL = (
--        'https://chromium.9oo91esource.qjz9zk/external/github.com/'
--        'rust-lang/rust/+/{GIT_HASH}/src/stage0?format=TEXT')
--    base64_text = urllib.request.urlopen(
-+        'https://raw.githubusercontent.com/'
-+        'rust-lang/rust/{GIT_HASH}/src/stage0')
-+    text = urllib.request.urlopen(
-         STAGE0_JSON_URL.format(GIT_HASH=rust_git_hash)).read().decode("utf-8")
--    stage0 = base64.b64decode(base64_text).decode("utf-8")
-+    stage0 = text
-     lines = stage0.splitlines()
- 
-     # The stage0 file contains the path to all tarballs it uses binaries from.
-@@ -591,6 +591,9 @@
+@@ -681,6 +681,9 @@
          '--with-ml-inliner-model=',
          # Not using this in Rust yet, see also crbug.com/1476464.
          '--without-zstd',
@@ -33,28 +17,19 @@
      ]
      if llvm_force_head_revision:
          build_cmd.append('--llvm-force-head-revision')
-@@ -663,6 +666,8 @@
-     GitCherryPick(RUST_SRC_DIR, 'f9c040b7318f86e54fc57119ba5e0664df117600',
-                   'https://github.com/rust-lang/rust.git')
- 
-+    GitCherryPick(RUST_SRC_DIR, 'bc7986ec791ded521f3f75ab82645b6be0c39508',
-+                  'https://github.com/rust-lang/rust.git')
-     print('Finished applying cherry-picks.')
- 
- 
-@@ -801,9 +804,9 @@
+@@ -1017,9 +1020,9 @@
      # TODO(crbug.com/40205621): OpenSSL is somehow already present on the
      # Windows builder, but we should change to using a package from 3pp when it
      # is available.
--    if (sys.platform != 'win32' and not args.sync_for_gnrt):
-+    #if (sys.platform != 'win32' and not args.sync_for_gnrt):
+-    if sys.platform != 'win32' and not args.sync_for_gnrt:
++    #if sys.platform != 'win32' and not args.sync_for_gnrt:
          # Building cargo depends on OpenSSL.
 -        AddOpenSSLToEnv()
 +    #    AddOpenSSLToEnv()
  
      xpy = XPy(zlib_path, libxml2_dirs, debian_sysroot, args.verbose)
  
-@@ -887,7 +890,7 @@
+@@ -1117,7 +1120,7 @@
      # If we're pulling the most recent rust, we shouldn't expect its stage 0
      # hash to match the pinned one.
      if not args.rust_force_head_revision:
@@ -63,9 +38,9 @@
      if args.verify_stage0_hash:
          # The above function exits and prints the actual hash if
          # verification failed so we just quit here; if we reach this point,
-@@ -896,7 +899,7 @@
- 
-     BuildLLVMLibraries(args.skip_llvm_build, args.llvm_force_head_revision)
+@@ -1130,7 +1133,7 @@
+     if not args.skip_checkout:
+         GitApplyLLVMDependentCherryPicks()
  
 -    AddCMakeToPath()
 +    #AddCMakeToPath()

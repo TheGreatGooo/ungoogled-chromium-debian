@@ -1,15 +1,14 @@
-@@ -44,6 +44,8 @@
- NCURSESW_CIPD_LINUX_AMD_PATH = 'infra/3pp/static_libs/ncursesw/linux-amd64'
- NCURSESW_CIPD_LINUX_AMD_VERSION = '6.0.chromium.1'
+@@ -46,7 +46,7 @@
  
-+BINDGEN_GIT_REPO = ('https://github.com/rust-lang/rust-bindgen')
-+
- EXE = '.exe' if sys.platform == 'win32' else ''
+ BINDGEN_GIT_VERSION = BINDGEN_REVISION
+ BINDGEN_GIT_REPO = (
+-    'https://chromium.9oo91esource.qjz9zk/external/'
++    'https://'
+     + 'github.com/rust-lang/rust-bindgen'
+ )
  
- # TODO(crbug.com/440975178) Not all tests pass.
-
-@@ -86,8 +85,8 @@
-     parts).  That's a bit icky, but ultimately okay.
+@@ -90,8 +90,8 @@
+     This will `fail_hard` and not return if `cargo` reports problems.
      """
      ncursesw_dir = None
 -    if sys.platform.startswith('linux'):
@@ -17,5 +16,5 @@
 +#    if sys.platform.startswith('linux'):
 +#        ncursesw_dir = FetchNcurseswLibrary()
  
-     cargo_bin = os.path.join(RUST_TOOLCHAIN_OUT_DIR, 'bin', f'cargo{EXE}')
-     rustc_bin = os.path.join(RUST_TOOLCHAIN_OUT_DIR, 'bin', f'rustc{EXE}')
+     llvm_dir = RUST_HOST_LLVM_INSTALL_DIR
+ 

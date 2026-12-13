@@ -100,4 +100,36 @@ run_block "$ws" "/usr/bin:/bin" > /dev/null 2>&1 || fail "block must work with d
 [ "$(cat "$ws/cipd_used.txt")" = "$ws/.cipd-only/cipd" ] || fail "block did not link depot_tools/.cipd_client"
 rm -rf "$ws"
 echo "ok: stage-2 cipd block resolves cipd alone, fails loudly when gn is not built"
+# --- 6. toolchain patches vs the domain-substituted sources -----------------
+# patches/{rust_build,build_bindgen,clang_build}.patch are applied by build.2.sh *after*
+# utils/domain_substitution.py, so their context lines contain the substituted host and the added
+# lines must not. In stage 2 they only have to apply; the hunks themselves are used by
+# build.llvm.sh/build.rust.sh.
+for p in rust_build build_bindgen clang_build; do
+  grep -E '^\+.*(qjz9zk|googlesource|commondatastorage)' "$REPO/patches/$p.patch" >/dev/null \
+    && fail "$p.patch adds a Google host on a + line"
+done
+
+# Do the hunks still apply to what the pipeline builds? Reproduce stage 2's input: the upstream file
+# with googlesource.com substituted the way ungoogled-chromium's domain_regex.list does
+# (google<...>.com -> 9oo91e<...>.qjz9zk). Only that host appears in these hunks' context.
+CHROMIUM_VERSION="${CHROMIUM_VERSION:-159.0.8154.58}"
+ws=$(mktemp -d)
+for pair in "tools/rust/build_rust.py rust_build" \
+            "tools/rust/build_bindgen.py build_bindgen" \
+            "tools/clang/scripts/build.py clang_build"; do
+  set -- $pair
+  mkdir -p "$ws/$(dirname "$1")"
+  curl -fsS --retry 3 --retry-delay 2 "$GN_URL_BASE/$CHROMIUM_VERSION/$1?format=TEXT" \
+    | base64 -d > "$ws/$1" || fail "could not fetch $1 at $CHROMIUM_VERSION (network/googlesource)"
+  sed -i 's#chromium\.googlesource\.com#chromium.9oo91esource.qjz9zk#g' "$ws/$1"
+  out=$( cd "$ws" && patch -u "$1" -i "$REPO/patches/$2.patch" 2>&1 ) \
+    || fail "$2.patch does not apply to $1 at $CHROMIUM_VERSION: $out"
+  echo "$out" | grep -q 'FAILED' && fail "$2.patch rejected hunks in $1 at $CHROMIUM_VERSION: $out"
+  echo "$out" | grep -E 'fuzz|offset' | sed "s|^|note: $2: |"
+  python3 -m py_compile "$ws/$1" || fail "$2.patch produced invalid python for $1"
+done
+rm -rf "$ws"
+echo "ok: toolchain patches apply with no rejected or fuzzed hunks to $CHROMIUM_VERSION"
+
 echo "PASS"

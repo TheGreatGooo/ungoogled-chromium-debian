@@ -116,6 +116,22 @@ popd
 
 cd $WORKSPACE
 pushd build/src
-patch -u tools/rust/build_rust.py -i ../../buildScript/ungoogled-chromium-debian-main/patches/rust_build.patch
-patch -u tools/rust/build_bindgen.py -i ../../buildScript/ungoogled-chromium-debian-main/patches/build_bindgen.patch
-patch -u tools/clang/scripts/build.py -i ../../buildScript/ungoogled-chromium-debian-main/patches/clang_build.patch 
+# The three toolchain scripts are patched AFTER utils/domain_substitution.py, so the patch context
+# carries the substituted host (chromium.9oo91esource.qjz9zk) that these hunks undo, together with
+# the CIPD/CDS downloads and cmake and ncursesw fetches they must not do. They only run in the
+# Ungoogled-llvm/-rust jobs (build.llvm.sh, build.rust.sh); stage 6 uses the prebuilt toolchains.
+# A hunk that silently stops applying is how Ungoogled-llvm ended up running
+#   fatal: unable to access 'https://chromium.9oo91esource.qjz9zk/external/github.com/llvm/llvm-project/'
+# so fail here, loudly, instead. Hunks regenerated for 159.0.8154.58; "bash selfcheck.sh" re-checks
+# them against the real sources.
+TOOLCHAIN_PATCHES="../../buildScript/ungoogled-chromium-debian-main/patches"
+for pair in "tools/rust/build_rust.py rust_build" \
+            "tools/rust/build_bindgen.py build_bindgen" \
+            "tools/clang/scripts/build.py clang_build"; do
+  set -- $pair
+  patch -u "$1" -i "$TOOLCHAIN_PATCHES/$2.patch" \
+    || { echo "ERROR: $2.patch does not apply to $1 - upstream changed it, regenerate the patch"; exit 1; }
+done
+# patch tolerates fuzz, and a fuzzed hunk can land in the wrong place, so check the result parses.
+python3 -m py_compile tools/rust/build_rust.py tools/rust/build_bindgen.py tools/clang/scripts/build.py \
+  || { echo "ERROR: toolchain patches produced invalid python"; exit 1; } 
