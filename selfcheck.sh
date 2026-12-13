@@ -318,4 +318,46 @@ grep -qF '2>&1 >/dev/null' "$REPO/build.6.sh" \
 rm -rf "$d9"
 echo "ok: build.6.sh lists every missing build input before building"
 
+# --- 10. the GCS-only dependency libclang (Ungoogled-6 #105) ---------------------------------------
+#   ninja: error: '../../third_party/llvm-libclang/bindings/python/clang/cindex.py', needed by
+#     'gen/v8/metagen/instance-types.h', missing and no known rule to make it
+# Not a CIPD host tool: DEPS fetches it as 'dep_type': 'gcs' from bucket chromium-browser-clang, and the
+# object name is derived from the rust + llvm pins, so build.2.sh must read it out of DEPS. The block is
+# executed against the real DEPS and the download is verified here (HEAD + range + sha256 of a cached
+# copy), because a wrong URL is otherwise a full chain lost in stage 2's own fetch step.
+grep -qF "src/third_party/llvm-libclang" "$REPO/build.2.sh" \
+  || fail "build.2.sh must provide third_party/llvm-libclang (v8's metagen edge needs cindex.py)"
+grep -qF 'storage.googleapis.com/' "$REPO/build.2.sh" \
+  || fail "build.2.sh must fetch libclang from https://storage.googleapis.com/<bucket>/<object>"
+grep -qF 'sha256sum' "$REPO/build.2.sh" || grep -q 'lc_sha' "$REPO/build.2.sh" \
+  || fail "the libclang tarball must be checked against DEPS' sha256sum"
+lc_block=$(sed -n '/^ \+clang_spec=\$(python3/,/^) || { echo "ERROR: could not read the llvm-libclang GCS/p' "$REPO/build.2.sh")
+[ -n "$lc_block" ] || fail "could not extract the llvm-libclang DEPS block from build.2.sh"
+d10=$(mktemp -d)
+curl -fsS --retry 3 --retry-delay 2 "$GN_URL_BASE/$CHROMIUM_VERSION/DEPS?format=TEXT" | base64 -d \
+  > "$d10/DEPS" || fail "could not fetch Chromium DEPS at $CHROMIUM_VERSION"
+# The block defines clang_spec only - lc_bucket/lc_obj/lc_sha are split out of it by the following
+# lines of build.2.sh, which are reproduced here so the check validates the same values.
+out=$( cd "$d10" && eval "$lc_block" && printf '%s\n' "$clang_spec" ) \
+  || fail "the llvm-libclang DEPS block failed against the real DEPS: $out"
+lc_bucket=${out%%|*}; lc_rest=${out#*|}; lc_obj=${lc_rest%%|*}; lc_sha=${lc_rest##*|}
+case "$lc_bucket" in chromium-browser-clang) ;; *) fail "unexpected libclang bucket '$lc_bucket'" ;; esac
+case "$lc_obj" in Linux_x64/rust-libclang-*.tar.xz) ;; *) fail "unexpected libclang object '$lc_obj'" ;; esac
+code=$(curl -sIL --retry 3 -o /dev/null -w '%{http_code}' "https://storage.googleapis.com/$lc_bucket/$lc_obj")
+[ "$code" = 200 ] || fail "https://storage.googleapis.com/$lc_bucket/$lc_obj -> http=$code"
+# 16 MB of a ~23 MB tarball is enough to prove the object is the real thing and still cheap
+curl -sL --retry 3 -r 0-16777215 -o "$d10/part" "https://storage.googleapis.com/$lc_bucket/$lc_obj"
+[ "$(wc -c < "$d10/part")" -eq 16777216 ] || fail "range request for $lc_obj returned fewer than 16 MB"
+# DEPS object names contain a directory ("Linux_x64/rust-libclang-..."), so the cache is flat.
+lc_cache="$HOME/.cache/selfcheck/$(printf '%s' "$lc_obj" | tr / _)"
+if [ -s "$lc_cache" ]; then
+  got=$(sha256sum "$lc_cache" | cut -d' ' -f1)
+  [ "$got" = "$lc_sha" ] || fail "cached $lc_obj sha256 $got != DEPS $lc_sha"
+  echo "ok: cached libclang tarball matches DEPS sha256"
+else
+  echo "note: libclang tarball not cached (\$HOME/.cache/selfcheck) - checked http=200 + 16 MB only"
+fi
+rm -rf "$d10"
+echo "ok: build.2.sh resolves libclang gs://$lc_bucket/$lc_obj ($lc_sha) from DEPS"
+
 echo PASS
