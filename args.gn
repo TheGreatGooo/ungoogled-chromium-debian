@@ -11,7 +11,15 @@ is_clang=true
 is_debug=false
 use_kerberos=false
 use_sysroot=false
-sysroot="/"
+# Must stay empty (the default), NOT "/". build/modules/BUILD.gn does
+# expand_directory("${sysroot}/${root_include_dir}") at gen time, so sysroot="/" concatenates to
+# "//usr/include", which gn resolves against the source root ->
+# "ERROR at //build/modules/BUILD.gn:113:23: Directory does not exist: <src>/usr/include/"
+# (Ungoogled-5 #160). Empty gives the absolute /usr/include, which is what a use_sysroot=false
+# build wants; nothing in build/config/compiler/BUILD.gn, build/toolchain/gcc_toolchain.gni,
+# build/toolchain/linux/BUILD.gn or the unbundle toolchain passes a ${sysroot}-derived flag when
+# use_sysroot is false.
+sysroot=""
 use_vaapi=true
 use_system_libffi=false
 custom_toolchain="//build/toolchain/linux/unbundle:default"
