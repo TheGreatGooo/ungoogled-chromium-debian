@@ -226,48 +226,31 @@ printf '%s %s\n' "$esbuild_pkg" "$esbuild_ver" > "$WORKSPACE/cipd-esbuild.ensure
 third_party/devtools-frontend/src/third_party/esbuild/esbuild --version
 
 
-# --- the other kind of missing input: a GCS-only dependency (libclang) -----------------------------
-# The stage-6 dry run (PR #18) listed exactly one missing input once esbuild was there, and it is not a
-# host binary that CIPD can hand us:
-#   ninja: error: '../../third_party/llvm-libclang/bindings/python/clang/cindex.py', needed by
-#     'gen/v8/metagen/instance-types.h', missing and no known rule to make it   (Ungoogled-6 #105)
-# v8's metagen action imports the clang python bindings, and //third_party/llvm-libclang is a
-# "dep_type: gcs" DEPS entry, so there is no CIPD package for it - gclient fetched a tarball out of a
-# bucket.  Same "condition: non_git_source" reason as everything above, so the -lite tarball has none
-# of it:
-#   'src/third_party/llvm-libclang': { 'dep_type': 'gcs', 'bucket': 'chromium-browser-clang',
-#     'objects': [{'object_name': 'Linux_x64/rust-libclang-...-llvmorg-24-...tar.xz',
-#                  'sha256sum': 'a111564c...', 'condition': 'host_os == "linux" and non_git_source'}]}
-# Everything is read out of DEPS rather than written here: the object name is derived from the rust and
-# llvm pins, so a toolchain roll changes it without an edit, and an entry that disappears fails here in
-# seconds rather than in stage 6 two hours from now.
-# Note which host this needs: storage.googleapis.com, which is NOT the host that killed
-# Ungoogled-rust #43 (commondatastorage.googleapis.com, see build.rust.sh) - and libclang.so.  It was
-# still reachable from this hub minutes after #105 failed: "GET
-# https://storage.googleapis.com/chromium-browser-clang/Linux_x64/rust-libclang-96a18bf5...tar.xz"
-# returned 200 / 23 178 056 bytes with sha256 a111564c0a12e67af48bfb093377671cc453a8d6a4308fc4822a37b44556c51a,
-# matching DEPS, and unpacked to exactly {bindings/python/clang/{cindex.py,__init__.py},
-# include/clang-c, lib/libclang.so} - 16 members, 110 MB.  The CIPD fallback below covers the case
-# where the node's resolver disagrees with that.
-if [ -f third_party/llvm-libclang/bindings/python/clang/cindex.py ]; then
-  echo "third_party/llvm-libclang already in the tree - nothing to fetch"
-else
-  clang_spec=$(python3 - DEPS 'host_os == "linux"' <<'PY'
+# --- GCS-only dependencies (the -lite tarball has none of them) -------------------------------------
+# DEPS entries with "dep_type": 'gcs' are tarballs gclient pulled out of a Google Cloud bucket, so
+# unlike the host tools above there is no CIPD package to fall back on. Two are needed to build
+# `chrome` and both gate on non_git_source:
+#   src/third_party/llvm-libclang            - v8's metagen action imports the clang python bindings
+#   third_party/devtools-frontend/src/node_modules - npm packages behind devtools' own generators
+# Every value is read out of the DEPS files rather than copied here, so a roll changes them without an
+# edit and a restructured entry fails in stage 2 in seconds instead of in stage 6 two hours later.
+gcs_fetch() {   # gcs_fetch <deps-file> <entry-key> <condition-needle> [<forbidden-needle>...]
+  local deps=$1 key=$2; shift 2
+  python3 - "$deps" "$key" "$@" <<'PY'
 import re, sys
 src = open(sys.argv[1], encoding='utf-8').read()
-key = "'src/third_party/llvm-libclang':"
+key, needles, forbidden = sys.argv[2], [a for a in sys.argv[3:] if a], ()
 if key not in src:
-    sys.exit("ERROR: no src/third_party/llvm-libclang entry in DEPS - the v8 metagen edge needs that "
-             "tree, re-read how it is fetched now")
-# Slice rather than bracket-match: gcs entries hold "objects": [ { ... }, ... ] and the LAST object's
-# closing brace is the first "\n      }" a naive entry regex looks for, which silently truncates that
-# object's fields (seen here: the linux entry parsed as having no sha256sum). "\n  }," is unambiguous
-# because nested braces here are indented 4 and 6.
-tail = src.index("\n  },", src.index(key) + len(key))
-entry = src[src.index(key):tail]
+    sys.exit("ERROR: no %s entry in %s - something in the build still needs it, re-read how DEPS "
+             "fetches it now" % (key, sys.argv[1]))
+# Slice key -> "\n  }," rather than bracket-match: these entries hold "objects": [ { ... }, ... ] and a
+# regex body ending at "\n      }" silently truncates the LAST object's fields (seen here: the linux
+# libclang entry parsed as having no sha256sum). Nested braces are indented 4 and 6, so "\n  }," is
+# the only top-level end.
+entry = src[src.index(key):src.index('\n  },', src.index(key))]
 bucket = re.search(r"'bucket':\s*'([^']+)'", entry)
 if not bucket:
-    sys.exit("ERROR: the llvm-libclang DEPS entry has no bucket")
+    sys.exit("ERROR: the %s entry in %s has no bucket" % (key, sys.argv[1]))
 for obj in re.finditer(r"\n      \{(.*?)\n      \}", entry, re.S):
     body = obj.group(1)
     name = re.search(r"'object_name':\s*'([^']+)'", body)
@@ -276,13 +259,32 @@ for obj in re.finditer(r"\n      \{(.*?)\n      \}", entry, re.S):
     if not (name and sha):
         continue
     cond = cond.group(1) if cond else ''
-    if sys.argv[2] in cond:      # 'host_os == "linux" and non_git_source'
+    if any(n in cond for n in forbidden):
+        continue
+    if not needles or any(n in cond for n in needles):
         print('%s|%s|%s' % (bucket.group(1), name.group(1), sha.group(1)))
         break
 else:
-    sys.exit("ERROR: no llvm-libclang object whose condition contains %r in DEPS" % sys.argv[2])
+    sys.exit("ERROR: no object of %s in %s matches %s" % (key, sys.argv[1], ', '.join(needles)))
 PY
-) || { echo "ERROR: could not read the llvm-libclang GCS entry out of DEPS"; exit 1; }
+}
+
+
+# --- third_party/llvm-libclang ----------------------------------------------------------------------
+# Ungoogled-6 #105 (the stage-6 dry run, one item on its list):
+#   ninja: error: '../../third_party/llvm-libclang/bindings/python/clang/cindex.py', needed by
+#     'gen/v8/metagen/instance-types.h', missing and no known rule to make it
+# Reachability, the thing every fix here has hinged on: storage.googleapis.com is NOT the host that
+# killed Ungoogled-rust #43 (that was commondatastorage.googleapis.com) and it answers from this hub
+# minutes after #105 - 200, 23 178 056 bytes, sha256 == DEPS, unpacking to 16 members / 110 MB:
+#   bindings/python/clang/{cindex.py,__init__.py}   include/clang-c   lib/libclang.so
+# The CIPD attempt below covers a node whose resolver disagrees; the egress table at the end of this
+# script settles it per run from the log that will already exist.
+if [ -f third_party/llvm-libclang/bindings/python/clang/cindex.py ]; then
+  echo "third_party/llvm-libclang already in the tree - nothing to fetch"
+else
+  clang_spec=$(gcs_fetch DEPS "'src/third_party/llvm-libclang'" 'host_os == "linux"' 'mac' 'win') \
+    || { echo "ERROR: could not read the llvm-libclang GCS entry out of DEPS"; exit 1; }
   lc_bucket=${clang_spec%%|*}; lc_rest=${clang_spec#*|}; lc_obj=${lc_rest%%|*}; lc_sha=${lc_rest##*|}
   echo "llvm-libclang: gs://$lc_bucket/$lc_obj"
   lc_tgz="$WORKSPACE/llvm-libclang.tar.xz"
@@ -316,6 +318,48 @@ PY
          echo "       Ungoogled-6 #105.  gs://$lc_bucket/$lc_obj (sha256 $lc_sha) is what DEPS fetches.";
          exit 1; }
   echo "llvm-libclang ok: $(du -sh third_party/llvm-libclang | cut -f1) $(ls third_party/llvm-libclang | tr '\n' ' ')"
+fi
+
+
+# --- third_party/devtools-frontend/src/node_modules --------------------------------------------------
+# PR #18's dry run was what made #105 print its whole list instead of one entry per chain, and the
+# nested devtools-frontend DEPS has one more non_git_source gap of the same kind:
+#   'node_modules': { 'dep_type': 'gcs', 'bucket': 'chromium-nodejs', 'condition': 'non_git_source',
+#     'objects': [{ 'object_name': 'devtools-frontend/c67f7262...',   # the name IS the sha256
+#                   'sha256sum': 'c67f7262...', 'size_bytes': 25471299,
+#                   'output_file': 'node_modules.tar.gz' }] }
+# Checked here rather than waited for, because the esbuild edge came from the very same subtree and a
+# stage-6 round trip costs 45 minutes. Verified from this hub: 200 / 25 471 299 bytes,
+# sha256 c67f72622077f8d20a0d641e63f95772120577b846ace3e3d434db9f13188350 == DEPS, 19 307 members with
+# .bin/ acorn esbuild ... at the top level, i.e. it unpacks straight into
+# third_party/devtools-frontend/src/.
+# NOT fetched from that file: third_party/emscripten-releases (348 MB) is gated on
+# checkout_cxx_debugging_extension_deps, which is False for a chrome build - the scan in build.6.sh
+# would name it if that ever changes.
+dtfe_src="third_party/devtools-frontend/src"
+if [ -d "$dtfe_src/node_modules" ]; then
+  echo "devtools-frontend node_modules present ($(ls "$dtfe_src/node_modules" | wc -l) entries) - nothing to fetch"
+else
+  nm_spec=$(gcs_fetch "$dtfe_src/DEPS" "'node_modules'" '') \
+    || { echo "ERROR: could not read the node_modules GCS entry out of $dtfe_src/DEPS"; exit 1; }
+  nm_bucket=${nm_spec%%|*}; nm_rest=${nm_spec#*|}; nm_obj=${nm_rest%%|*}; nm_sha=${nm_rest##*|}
+  echo "node_modules: gs://$nm_bucket/$nm_obj"
+  nm_tgz="$WORKSPACE/devtools-node_modules.tar.gz"
+  if [ ! -s "$nm_tgz" ]; then
+    curl -fsSL --retry 5 --retry-delay 10 --connect-timeout 30 \
+      -o "$nm_tgz" "https://storage.googleapis.com/$nm_bucket/$nm_obj" || nm_tgz=""
+  fi
+  [ -n "$nm_tgz" ] && [ -s "$nm_tgz" ] \
+    || { echo "ERROR: could not download gs://$nm_bucket/$nm_obj for devtools-frontend's node_modules.";
+         echo "       Neither could it be skipped: devtools generators read packages from there."; exit 1; }
+  got=$(sha256sum "$nm_tgz" | cut -d' ' -f1)
+  [ "$got" = "$nm_sha" ] || { echo "ERROR: $nm_tgz sha256 $got != DEPS $nm_sha"; exit 1; }
+  # $dtfe_src, not node_modules: the archive's own top level is the package list (.bin/, acorn/, ...).
+  tar -xzf "$nm_tgz" -C "$dtfe_src"
+  [ -d "$dtfe_src/node_modules" ] \
+    || { echo "ERROR: unpacking gs://$nm_bucket/$nm_obj did not create $dtfe_src/node_modules - the";
+         echo "       archive layout changed, look at 'tar tzf' before guessing another -C target."; exit 1; }
+  echo "node_modules ok: $(ls "$dtfe_src/node_modules" | wc -l) entries, $(du -sh "$dtfe_src/node_modules" | cut -f1)"
 fi
 
 
