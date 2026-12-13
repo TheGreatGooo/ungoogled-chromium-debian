@@ -174,6 +174,30 @@ TOOLS
 # than let stage 6 rediscover it. The others above only warn.
 [ -x third_party/gperf/cipd/bin/gperf ] \
   || { echo "ERROR: no third_party/gperf/cipd/bin/gperf - the -lite tarball has no host tools and cipd could not supply one (no egress to chrome-infra-packages.appspot.com?)"; exit 1; }
+# --- buildtools/linux64/gn: the one host tool that is not a ninja input ------------------------------
+# DEPS gets gn from CIPD, so a binary (non-git) checkout always has it and the tarball does not:
+#   'src/buildtools/linux64': {'packages': [{'package': 'gn/gn/linux-${{arch}}',
+#                                            'version': Var('gn_version')}],
+#                              'dep_type': 'cipd', 'condition': 'host_os == "linux" and non_git_source'}
+# Nothing breaks in stage 5 because that uses this script's own bootstrap build (out/Default/gn, above).
+# It breaks in stage 6, inside an action, because build tools that need gn look for it at the DEPS path
+# and then fall back to $PATH - v8's metagen (tools/metagen/compile_flags.py, _find_gn) does exactly
+# that.  Ungoogled-6 #109 got 18 839 / 57 881 targets in and died with a gn diagnostic stage 5 never
+# produced for the same //.gn and the same args.gn:
+#   [metagen] `gn desc .../out/tmp79wv3v1k //v8:v8_base_without_compiler(...) ` failed (exit 1)
+#   ERROR at //.gn:480:5: Assignment had no effect.
+#     You set the variable "allow_circular_includes_from_allowlist" here and it was unused ...
+# //.gn:479-481 at this tag really is an assignment the file never reads again, and gn only reports that
+# when the value is unused AT RUN TIME, so it is version- AND arg-dependent: whatever gn was on the
+# agent's PATH (buildtools/linux64/ is absent, so _find_gn took its shutil.which("gn") fallback) rejected
+# what out/Default/gn accepted.  The invariant every other chromium build has is "one gn for gen and for
+# desc", so restore it with the binary this tree was configured by - same source this tarball carries
+# (buildtools/third_party/gn at DEPS' gn checkout), no download, byte-identical to stage 5's:
+echo "gn on the agent PATH (before): $(command -v gn || echo 'none')"
+echo "  PATH gn version: $(gn --version 2>&1 | head -1)"
+install -D -m 755 out/Default/gn buildtools/linux64/gn
+[ -x buildtools/linux64/gn ] || { echo "ERROR: could not install buildtools/linux64/gn"; exit 1; }
+echo "buildtools/linux64/gn: $(buildtools/linux64/gn --version) (copied from out/Default/gn: $(out/Default/gn --version))"
 # --- devtools-frontend's own DEPS: esbuild ---------------------------------------------------------
 # esbuild is in neither DEPS list above nor Chromium's DEPS (grep for it there finds nothing), and the
 # first run that ever reached ninja needed it:
@@ -522,3 +546,59 @@ for dir in third_party/gperf/cipd third_party/ninja third_party/siso/cipd third_
   printf '%-38s %s\n' "$dir" "$(ls "$dir" 2>/dev/null | head -5 | tr '\n' ' ')"
   [ -d "$dir" ] || echo "$dir -> absent"
 done
+# --- every cipd/gcs entry DEPS would have gclient fetched, present or not ---------------------------
+# The -lite tarball carries none of the binaries and only some of the data, and ninja reports only the
+# missing ones an action declares as inputs - one per chain (#103 gperf, #104 esbuild, #105 llvm-libclang,
+# #106 clang-format).  gn (#109) went further: a tool an action resolves by path at RUN time is not a
+# ninja input at all, so no dry run can list it.  This prints the reality for every entry that is active
+# for a linux x64 non-git build, so the answer to "was it there?" is one grep instead of one chain.  The
+# verdict for each (installed here / another stage / not part of chrome) is in selfcheck.sh section 12.
+python3 - <<'PY' || echo "WARNING: the DEPS inventory failed - not a build failure"
+import os, re, sys
+
+src = open('DEPS', encoding='utf-8', errors='replace').read()
+# The build's own settings, from args.gn and this build's host: conditions in DEPS are python and are
+# evaluated by gclient against these.
+ENV = {'host_os': 'linux', 'host_cpu': 'x64', 'target_cpu': 'x64', 'non_git_source': True,
+       'checkout_linux': True, 'checkout_mac': False, 'checkout_win': False,
+       'checkout_android': False, 'checkout_ios': False, 'checkout_chromeos': False,
+       'checkout_fuchsia': False, 'build_with_chromium': True, 'download_deps': True,
+       'llvm_force_head_revision': False, 'rust_force_head_revision': False}
+
+
+def active(cond):
+    """Entry-level condition only: per-object ones pick platforms inside one entry."""
+    if not cond:
+        return True
+    env = dict(ENV)
+    # Literals are masked when collecting names, so host_os == "linux" does not ask for a variable
+    # called linux; the expression that is evaluated is the original.
+    for name in {n for n in re.findall(r'[A-Za-z_][A-Za-z_0-9.]*', re.sub(r'"[^"]*"', '""', cond))}:
+        env.setdefault(name, None)          # unknown variable -> falsy, like an unset gclient var
+    try:
+        return bool(eval(cond, {'__builtins__': {}}, env))
+    except Exception:
+        return False
+
+
+rows, absent = [], []
+for m in re.finditer(r"\n  '([^']+)':\s*\{(.*?)\n  \},", src, re.S):
+    path, body = m.group(1), m.group(2)
+    kind = 'cipd' if "'dep_type': 'cipd'" in body else ('gcs' if "'dep_type': 'gcs'" in body else None)
+    if not kind or not path.startswith('src/'):
+        continue
+    cond = re.search(r"'condition':\s*'([^']*)'", body)
+    if not active(cond.group(1) if cond else ''):
+        continue
+    rel = path[len('src/'):]
+    megabytes = sum(int(s) for s in re.findall(r"'size_bytes':\s*(\d+)", body)) // (1024 * 1024)
+    have = os.path.isdir(rel) or os.path.exists(rel)
+    rows.append('%-52s %-4s %6s MB  %s' % (rel, kind, megabytes or '-',
+                                           'present' if have else 'ABSENT'))
+    if not have:
+        absent.append(rel)
+print('=== DEPS entries active for this build: %d, missing from the tree: %d ==='
+      % (len(rows), len(absent)))
+for line in sorted(rows):
+    print('  ' + line)
+PY
