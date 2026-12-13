@@ -202,4 +202,30 @@ echo "note: abseil $abseil_ver -> github api http=$code"
 rm -rf "$d"
 echo "ok: build.rust.sh builds crubit with both domain_regex spellings and both pins on GitHub"
 
+# SetUpBuildTools() -> AddCMakeToPath() downloads cmake from commondatastorage.googleapis.com unless
+# third_party/llvm-build-tools/<name>/bin exists (Ungoogled-rust #43: "<urlopen error [Errno -2] Name
+# or service not known>" at build_crubit.py:491). build.rust.sh pre-links the image's cmake there,
+# using the name read out of build.py - check both the happy path and the drift case.
+cm_block=$(sed -n '/^cmake_names=/,/^done$/p' "$REPO/build.rust.sh")
+[ -n "$cm_block" ] || fail "could not extract the cmake stub block from build.rust.sh"
+cm2=$(mktemp -d); mkdir -p "$cm2/tools/clang/scripts" "$cm2/bin"
+curl -fsS --retry 3 --retry-delay 2 "$GN_URL_BASE/$CHROMIUM_VERSION/tools/clang/scripts/build.py?format=TEXT" \
+  | base64 -d > "$cm2/tools/clang/scripts/build.py" \
+  || fail "could not fetch tools/clang/scripts/build.py at $CHROMIUM_VERSION"
+printf '#!/bin/sh\necho "cmake version 0.0-stub"\n' > "$cm2/bin/cmake"; chmod +x "$cm2/bin/cmake"
+printf '%s\n' "$cm_block" > "$cm2/cm.sh"
+out=$( cd "$cm2" && PATH="$cm2/bin:/usr/bin:/bin" bash -e cm.sh 2>&1 ) \
+  || fail "cmake stub block failed against real build.py: $out"
+cm_name=$(sed -n "s/.*zip_name = '\(cmake-[^']*linux-x86_64\)\.tar\.gz'.*/\1/p" "$cm2/tools/clang/scripts/build.py")
+[ -n "$cm_name" ] || fail "section 8 itself cannot read the cmake name out of build.py at $CHROMIUM_VERSION"
+[ -L "$cm2/third_party/llvm-build-tools/$cm_name/bin/cmake" ] \
+  || fail "no cmake symlink where AddCMakeToPath() looks: third_party/llvm-build-tools/$cm_name/bin ($out)"
+# and if build.py stops matching, the block must fail instead of letting the download happen
+sed -i "s/zip_name = 'cmake-/zip_name_moved = 'cmake-/" "$cm2/tools/clang/scripts/build.py"
+rm -rf "$cm2/third_party"
+( cd "$cm2" && PATH="$cm2/bin:/usr/bin:/bin" bash -e cm.sh >/dev/null 2>&1 ) \
+  && fail "the cmake stub block must fail when build.py's zip_name line changes shape"
+rm -rf "$cm2"
+echo "ok: build.rust.sh gives AddCMakeToPath() the image cmake at third_party/llvm-build-tools/$cm_name"
+
 echo PASS
