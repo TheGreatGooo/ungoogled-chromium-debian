@@ -227,19 +227,37 @@ third_party/devtools-frontend/src/third_party/esbuild/esbuild --version
 
 
 # --- GCS-only dependencies (the -lite tarball has none of them) -------------------------------------
-# DEPS entries with "dep_type": 'gcs' are tarballs gclient pulled out of a Google Cloud bucket, so
-# unlike the host tools above there is no CIPD package to fall back on. Two are needed to build
-# `chrome` and both gate on non_git_source:
-#   src/third_party/llvm-libclang            - v8's metagen action imports the clang python bindings
-#   third_party/devtools-frontend/src/node_modules - npm packages behind devtools' own generators
+# DEPS entries with "dep_type": 'gcs' are files gclient pulled out of a Google Cloud bucket, so unlike
+# the host tools above there is no CIPD package to fall back on. Three are needed to build `chrome`,
+# all gated on non_git_source / host_os == "linux", and stage 6 found them one chain at a time until
+# the -k 0 scan started listing them up front:
+#   src/third_party/llvm-libclang                 #105 - v8's metagen action imports cindex.py
+#   third_party/devtools-frontend/src/node_modules   - npm packages behind devtools' own generators
+#   src/buildtools/linux64-format                #106 - crubit formats every generated header with it:
+#     ninja: error: '../../buildtools/linux64-format/clang-format', needed by
+#       'gen/third_party/crubit/support/rs_std/rs_alloc.h', missing and no known rule to make it
 # Every value is read out of the DEPS files rather than copied here, so a roll changes them without an
 # edit and a restructured entry fails in stage 2 in seconds instead of in stage 6 two hours later.
-gcs_fetch() {   # gcs_fetch <deps-file> <entry-key> <condition-needle> [<forbidden-needle>...]
+gcs_fetch() {   # gcs_fetch <deps-file> <entry-key> <condition-needle> [--forbidden <a,b,c>]
   local deps=$1 key=$2; shift 2
   python3 - "$deps" "$key" "$@" <<'PY'
 import re, sys
 src = open(sys.argv[1], encoding='utf-8').read()
-key, needles, forbidden = sys.argv[2], [a for a in sys.argv[3:] if a], ()
+key, args = sys.argv[2], sys.argv[3:]
+# --forbidden takes comma-separated platform tags, compared against the VALUES of the condition's
+# `var == "value"` pairs rather than as substrings: "mac" occurs inside non_git_source and inside the
+# chromium-clang-format bucket, and "linux" inside buildtools/linux64-format, so a substring test
+# rejects exactly the object that is wanted here. The flag's own value must not become a needle either
+# (seen here: "no object matches host_os == \"linux\", mac,win").
+forbidden, needles, skip = [], [], False
+for arg in args:
+    if skip:
+        forbidden = [v for v in arg.split(',') if v]
+        skip = False
+    elif arg == '--forbidden':
+        skip = True
+    elif arg and not arg.startswith('--'):
+        needles.append(arg)
 if key not in src:
     sys.exit("ERROR: no %s entry in %s - something in the build still needs it, re-read how DEPS "
              "fetches it now" % (key, sys.argv[1]))
@@ -251,6 +269,13 @@ entry = src[src.index(key):src.index('\n  },', src.index(key))]
 bucket = re.search(r"'bucket':\s*'([^']+)'", entry)
 if not bucket:
     sys.exit("ERROR: the %s entry in %s has no bucket" % (key, sys.argv[1]))
+# A condition may be written once for the whole entry (buildtools/linux64-format) or per object
+# (third_party/llvm-libclang, where the four platforms are four objects). gclient treats the entry-level
+# one as inherited by every object, so both are matched together - searching the whole entry instead
+# would read the FIRST object's condition as the entry's.
+head = entry[:entry.index("'objects'")] if "'objects'" in entry else entry
+head_cond = re.search(r"'condition':\s*'([^']*)'", head)
+head_cond = head_cond.group(1) if head_cond else ''
 for obj in re.finditer(r"\n      \{(.*?)\n      \}", entry, re.S):
     body = obj.group(1)
     name = re.search(r"'object_name':\s*'([^']+)'", body)
@@ -258,15 +283,49 @@ for obj in re.finditer(r"\n      \{(.*?)\n      \}", entry, re.S):
     cond = re.search(r"'condition':\s*'([^']*)'", body)
     if not (name and sha):
         continue
-    cond = cond.group(1) if cond else ''
-    if any(n in cond for n in forbidden):
+    cond = (head_cond + ' ' + (cond.group(1) if cond else '')).strip()
+    values = {v for _, v in re.findall(r"([A-Za-z_][A-Za-z_0-9.]*)\s*==\s*\"([^\"]*)\"", cond)}
+    if values & set(forbidden):
         continue
     if not needles or any(n in cond for n in needles):
-        print('%s|%s|%s' % (bucket.group(1), name.group(1), sha.group(1)))
+        # output_file decides what gclient does with the download: absent means "the archive is the
+        # dependency directory", "*.tar.gz" means unpack it there, anything else ("clang-format") is a
+        # single file written verbatim. Emit it instead of guessing per call site.
+        out = re.search(r"'output_file':\s*'([^']*)'", body)
+        print('%s|%s|%s|%s' % (bucket.group(1), name.group(1), sha.group(1), out.group(1) if out else ''))
         break
 else:
-    sys.exit("ERROR: no object of %s in %s matches %s" % (key, sys.argv[1], ', '.join(needles)))
+    sys.exit("ERROR: no object of %s in %s matches %s (forbidden: %s)"
+             % (key, sys.argv[1], ', '.join(needles), ', '.join(forbidden) or '-'))
 PY
+}
+
+# gcs_get <destination-dir> <spec>      spec from gcs_fetch: bucket|object|sha256|output_file
+# Caches under $WORKSPACE so a re-run of stage 2 does not refetch, verifies sha256 before touching the
+# tree, then either unpacks (libclang, node_modules) or installs one file (clang-format).
+gcs_get() {
+  local dir=$1 spec=$2
+  local bucket=${spec%%|*} rest=${spec#*|}
+  local obj=${rest%%|*}; rest=${rest#*|}
+  local sha=${rest%%|*} out=${rest#*|}
+  local cache="$WORKSPACE/$(printf '%s' "$obj" | tr / _)"
+  if [ ! -s "$cache" ]; then
+    # --retry: each of these is a stage-6 blocker and one dropped 25 MB transfer costs a whole chain.
+    curl -fsSL --retry 5 --retry-delay 10 --connect-timeout 30 \
+      -o "$cache" "https://storage.googleapis.com/$bucket/$obj" \
+      || { echo "ERROR: could not download gs://$bucket/$obj (storage.googleapis.com - see the egress"
+           echo "       table at the end of this script)"; return 1; }
+  fi
+  local got
+  got=$(sha256sum "$cache" | cut -d' ' -f1)
+  [ "$got" = "$sha" ] || { echo "ERROR: $cache sha256 $got != DEPS $sha"; return 1; }
+  mkdir -p "$dir"
+  case "$out" in
+    *.tar|*.tar.gz|*.tgz|*.tar.xz|*.tar.bz2|*.tbz2) tar -xf "$cache" -C "$dir" ;;
+    '') tar -xf "$cache" -C "$dir" ;;                       # the archive IS the dependency directory
+    *)  install -m 755 "$cache" "$dir/$out" ;;              # one binary, written where DEPS says
+  esac
+  echo "  gs://$bucket/$obj -> $dir${out:+/$out} ($out)"
 }
 
 
@@ -283,24 +342,10 @@ PY
 if [ -f third_party/llvm-libclang/bindings/python/clang/cindex.py ]; then
   echo "third_party/llvm-libclang already in the tree - nothing to fetch"
 else
-  clang_spec=$(gcs_fetch DEPS "'src/third_party/llvm-libclang'" 'host_os == "linux"' 'mac' 'win') \
+  clang_spec=$(gcs_fetch DEPS "'src/third_party/llvm-libclang'" 'host_os == "linux"' --forbidden mac,win) \
     || { echo "ERROR: could not read the llvm-libclang GCS entry out of DEPS"; exit 1; }
-  lc_bucket=${clang_spec%%|*}; lc_rest=${clang_spec#*|}; lc_obj=${lc_rest%%|*}; lc_sha=${lc_rest##*|}
-  echo "llvm-libclang: gs://$lc_bucket/$lc_obj"
-  lc_tgz="$WORKSPACE/llvm-libclang.tar.xz"
-  if [ ! -s "$lc_tgz" ]; then
-    # --retry because this is the only stage-6 blocker and a 23 MB transfer failing once costs an
-    # entire chain; -z so a 404 page is not unpacked as a tree.
-    curl -fsSL --retry 5 --retry-delay 10 --connect-timeout 30 \
-      -o "$lc_tgz" "https://storage.googleapis.com/$lc_bucket/$lc_obj" \
-      || lc_tgz=""
-  fi
-  if [ -n "$lc_tgz" ] && [ -s "$lc_tgz" ]; then
-    got=$(sha256sum "$lc_tgz" | cut -d' ' -f1)
-    [ "$got" = "$lc_sha" ] || { echo "ERROR: $lc_tgz sha256 $got != DEPS $lc_sha"; exit 1; }
-    mkdir -p third_party/llvm-libclang
-    tar -xJf "$lc_tgz" -C third_party/llvm-libclang
-  else
+  lc_bucket=${clang_spec%%|*}; lc_rest=${clang_spec#*|}; lc_obj=${lc_rest%%|*}
+  if ! gcs_get third_party/llvm-libclang "$clang_spec"; then
     # No egress to storage.googleapis.com: try the CIPD mirror of libclang, same mechanism as the host
     # tools above.  Its version is NOT what DEPS pins, so this is a warning rather than a silent win:
     # a libclang that does not match third_party/llvm-build shows up as metagen errors.  No DEPS entry
@@ -315,7 +360,7 @@ else
   [ -f third_party/llvm-libclang/bindings/python/clang/cindex.py ] \
     || { echo "ERROR: no third_party/llvm-libclang/bindings/python/clang/cindex.py - the ninja edge for";
          echo "       gen/v8/metagen/instance-types.h has no rule to make it without it, which is exactly";
-         echo "       Ungoogled-6 #105.  gs://$lc_bucket/$lc_obj (sha256 $lc_sha) is what DEPS fetches.";
+         echo "       Ungoogled-6 #105.  gs://$lc_bucket/$lc_obj is what DEPS fetches.";
          exit 1; }
   echo "llvm-libclang ok: $(du -sh third_party/llvm-libclang | cut -f1) $(ls third_party/llvm-libclang | tr '\n' ' ')"
 fi
@@ -342,24 +387,47 @@ if [ -d "$dtfe_src/node_modules" ]; then
 else
   nm_spec=$(gcs_fetch "$dtfe_src/DEPS" "'node_modules'" '') \
     || { echo "ERROR: could not read the node_modules GCS entry out of $dtfe_src/DEPS"; exit 1; }
-  nm_bucket=${nm_spec%%|*}; nm_rest=${nm_spec#*|}; nm_obj=${nm_rest%%|*}; nm_sha=${nm_rest##*|}
-  echo "node_modules: gs://$nm_bucket/$nm_obj"
-  nm_tgz="$WORKSPACE/devtools-node_modules.tar.gz"
-  if [ ! -s "$nm_tgz" ]; then
-    curl -fsSL --retry 5 --retry-delay 10 --connect-timeout 30 \
-      -o "$nm_tgz" "https://storage.googleapis.com/$nm_bucket/$nm_obj" || nm_tgz=""
-  fi
-  [ -n "$nm_tgz" ] && [ -s "$nm_tgz" ] \
-    || { echo "ERROR: could not download gs://$nm_bucket/$nm_obj for devtools-frontend's node_modules.";
-         echo "       Neither could it be skipped: devtools generators read packages from there."; exit 1; }
-  got=$(sha256sum "$nm_tgz" | cut -d' ' -f1)
-  [ "$got" = "$nm_sha" ] || { echo "ERROR: $nm_tgz sha256 $got != DEPS $nm_sha"; exit 1; }
+  nm_bucket=${nm_spec%%|*}; nm_rest=${nm_spec#*|}; nm_obj=${nm_rest%%|*}
   # $dtfe_src, not node_modules: the archive's own top level is the package list (.bin/, acorn/, ...).
-  tar -xzf "$nm_tgz" -C "$dtfe_src"
+  gcs_get "$dtfe_src" "$nm_spec" \
+    || { echo "ERROR: devtools generators read packages from $dtfe_src/node_modules and it cannot be";
+         echo "       built without them, so this cannot be skipped either."; exit 1; }
   [ -d "$dtfe_src/node_modules" ] \
     || { echo "ERROR: unpacking gs://$nm_bucket/$nm_obj did not create $dtfe_src/node_modules - the";
          echo "       archive layout changed, look at 'tar tzf' before guessing another -C target."; exit 1; }
   echo "node_modules ok: $(ls "$dtfe_src/node_modules" | wc -l) entries, $(du -sh "$dtfe_src/node_modules" | cut -f1)"
+fi
+
+
+# --- buildtools/linux64-format (clang-format) --------------------------------------------------------
+# Ungoogled-6 #106, one item again, and this one is crubit's own fault line: every header crubit
+# generates is piped through clang-format, so the bindgen step for support/rs_std needs the binary:
+#   ninja: error: '../../buildtools/linux64-format/clang-format', needed by
+#     'gen/third_party/crubit/support/rs_std/rs_alloc.h', missing and no known rule to make it
+# DEPS pins it as ONE file, not an archive - which is why gcs_get needs output_file:
+#   'src/buildtools/linux64-format': { 'dep_type': 'gcs', 'bucket': 'chromium-clang-format',
+#     'condition': 'host_os == "linux" and non_git_source',
+#     'objects': [{ 'object_name': 'f5485c39451137ee943021a0fb63738b306c5026',
+#                   'sha256sum': '5d384f2a3e72f01c5c61dd07e3a2577723cfa20c8c019131467f00fb6da8a75c',
+#                   'size_bytes': 3764032, 'output_file': 'clang-format' }] }
+# Verified from this hub: 200 / 3 764 032 bytes, sha256 == DEPS, and it runs:
+#   clang-format version 23.0.0git (.../llvm-project 20b6ec66967ac2a8f932863c1abf251e5b17a843)
+if [ -x buildtools/linux64-format/clang-format ]; then
+  echo "buildtools/linux64-format/clang-format present - nothing to fetch"
+else
+  fmt_spec=$(gcs_fetch DEPS "'src/buildtools/linux64-format'" 'host_os == "linux"' --forbidden mac,win) \
+    || { echo "ERROR: could not read the clang-format GCS entry out of DEPS"; exit 1; }
+  fmt_bucket=${fmt_spec%%|*}; fmt_rest=${fmt_spec#*|}; fmt_obj=${fmt_rest%%|*}
+  gcs_get buildtools/linux64-format "$fmt_spec" \
+    || { echo "ERROR: crubit formats every generated header with clang-format, e.g.";
+         echo "       gen/third_party/crubit/support/rs_std/rs_alloc.h - stage 6 cannot run without it.";
+         exit 1; }
+  [ -x buildtools/linux64-format/clang-format ] \
+    || { echo "ERROR: no buildtools/linux64-format/clang-format after installing gs://$fmt_bucket/$fmt_obj";
+         exit 1; }
+  # Not the pinned version that matters, only proof the file is an executable ELF for this arch: the
+  # error otherwise is a ninja action failing after 20 minutes with "Exec format error".
+  buildtools/linux64-format/clang-format --version
 fi
 
 

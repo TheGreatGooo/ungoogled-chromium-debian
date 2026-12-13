@@ -331,10 +331,12 @@ grep -qF "src/third_party/llvm-libclang" "$REPO/build.2.sh" \
   || fail "build.2.sh must provide third_party/llvm-libclang (v8's metagen edge needs cindex.py)"
 grep -qF "'node_modules'" "$REPO/build.2.sh" \
   || fail "build.2.sh must provide devtools-frontend's node_modules (same non_git_source GCS gap)"
+grep -qF "'src/buildtools/linux64-format'" "$REPO/build.2.sh" \
+  || fail "build.2.sh must provide buildtools/linux64-format/clang-format (crubit formats every header)"
 grep -qF 'storage.googleapis.com/' "$REPO/build.2.sh" \
   || fail "GCS dependencies must be fetched from https://storage.googleapis.com/<bucket>/<object>"
-grep -q 'lc_sha\|nm_sha' "$REPO/build.2.sh" \
-  || fail "the GCS tarballs must be verified against DEPS' sha256sum"
+grep -qF '!= DEPS $sha' "$REPO/build.2.sh" \
+  || fail "gcs_get must verify every GCS object against DEPS' sha256sum before touching the tree"
 gcs_fn=$(sed -n '/^gcs_fetch() {/,/^}$/p' "$REPO/build.2.sh")
 [ -n "$gcs_fn" ] || fail "could not extract gcs_fetch() from build.2.sh"
 d10=$(mktemp -d)
@@ -351,12 +353,13 @@ curl -fsS --retry 3 --retry-delay 2 \
 # progress lines go to stderr so that $(...) still captures only the bucket|object|sha256 spec.
 check_gcs() {   # check_gcs <file> <key> <needle> <forbidden...>
   local file=$1 key=$2; shift 2
-  local spec bucket obj sha code n
+  local spec bucket obj sha out code n
   spec=$( eval "$gcs_fn" && gcs_fetch "$file" "$key" "$@" ) \
     || fail "gcs_fetch($key) failed against $(basename "$file")"
-  bucket=${spec%%|*}; local rest=${spec#*|}; obj=${rest%%|*}; sha=${rest##*|}
+  bucket=${spec%%|*}; local rest=${spec#*|}; obj=${rest%%|*}; rest=${rest#*|}
+  sha=${rest%%|*}; out=${rest#*|}
   [ -n "$bucket" ] && [ -n "$obj" ] && [ ${#sha} -eq 64 ] \
-    || fail "gcs_fetch($key) returned '$spec', expected bucket|object|sha256"
+    || fail "gcs_fetch($key) returned '$spec', expected bucket|object|sha256|output_file"
   code=$(curl -sIL --retry 3 -o /dev/null -w '%{http_code}' "https://storage.googleapis.com/$bucket/$obj")
   [ "$code" = 200 ] || fail "https://storage.googleapis.com/$bucket/$obj -> http=$code"
   n=$(curl -sL --retry 3 -r 0-262143 -o /dev/null -w '%{size_download}' \
@@ -373,14 +376,41 @@ check_gcs() {   # check_gcs <file> <key> <needle> <forbidden...>
   fi
   printf '%s\n' "$spec"
 }
-lc_spec=$(check_gcs "$d10/DEPS" "'src/third_party/llvm-libclang'" 'host_os == "linux"' mac win)
+# --forbidden is compared against the VALUES of the condition's == pairs. A substring test cannot work:
+# "mac" also occurs in non_git_source and in chromium-clang-format, "linux" in buildtools/linux64-format.
+grep -qF -- '--forbidden mac,win' "$REPO/build.2.sh" \
+  || fail "gcs_fetch must forbid platform tags with --forbidden, see the note above the gcs_fetch call"
+lc_spec=$(check_gcs "$d10/DEPS" "'src/third_party/llvm-libclang'" 'host_os == "linux"' --forbidden mac,win)
 lc_obj=${lc_spec#*|}; lc_obj=${lc_obj%%|*}
 case "$lc_obj" in Linux_x64/rust-libclang-*.tar.xz) ;; *) fail "unexpected libclang object '$lc_obj'" ;; esac
 nm_spec=$(check_gcs "$d10/src/third_party/devtools-frontend/DEPS" "'node_modules'" '')
 nm_bucket=${nm_spec%%|*}; nm_obj=${nm_spec#*|}; nm_obj=${nm_obj%%|*}
 case "$nm_bucket" in chromium-nodejs) ;; *) fail "unexpected node_modules bucket '$nm_bucket'" ;; esac
 case "$nm_obj" in devtools-frontend/*) ;; *) fail "unexpected node_modules object '$nm_obj'" ;; esac
+
+# clang-format is one FILE, not an archive (output_file: 'clang-format'), and crubit pipes every
+# generated header through it (Ungoogled-6 #106: gen/third_party/crubit/support/rs_std/rs_alloc.h), so
+# gcs_get's install path is exercised end to end here: real spec from the real DEPS, real download into
+# a throwaway "workspacetrue tree", and the binary is then actually executed.
+fmt_spec=$(check_gcs "$d10/DEPS" "'src/buildtools/linux64-format'" 'host_os == "linux"' --forbidden mac,win)
+fmt_out=${fmt_spec##*|}
+[ "$fmt_out" = "clang-format" ] \
+  || fail "clang-format's DEPS output_file is '$fmt_out', not a single file - gcs_get would unpack it"
+fmt_bucket=${fmt_spec%%|*}; fmt_obj=${fmt_spec#*|}; fmt_obj=${fmt_obj%%|*}
+mkdir -p "$d10/workspacetrue"
+if gcs_fn_get=$(sed -n '/^gcs_get() {/,/^}$/p' "$REPO/build.2.sh") && \
+   ( cd "$d10" && WORKSPACE="$d10/workspacetrue" && eval "$gcs_fn" && eval "$gcs_fn_get" \
+     && gcs_get buildtools/linux64-format "$fmt_spec" >/dev/null ); then
+  [ -x "$d10/buildtools/linux64-format/clang-format" ] \
+    || fail "gcs_get did not install an executable buildtools/linux64-format/clang-format"
+  [ "$(wc -c < "$d10/buildtools/linux64-format/clang-format")" -gt 1000000 ] \
+    || fail "installed clang-format is tiny - wrong object?"
+  echo "ok:   gcs_get installs clang-format as one executable file: \
+$("$d10/buildtools/linux64-format/clang-format" --version 2>/dev/null || echo 'did not run on this host')"
+else
+  fail "gcs_get(buildtools/linux64-format) failed for gs://$fmt_bucket/$fmt_obj"
+fi
 rm -rf "$d10"
-echo "ok: build.2.sh resolves libclang $(basename "$lc_obj") and node_modules $(basename "$nm_obj") from DEPS"
+echo "ok: build.2.sh resolves libclang $(basename "$lc_obj"), node_modules $(basename "$nm_obj") and clang-format from DEPS"
 
 echo PASS
