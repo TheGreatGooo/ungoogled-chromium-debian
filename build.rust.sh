@@ -61,10 +61,23 @@ for name in $cmake_names; do
     echo "AddCMakeToPath(): $dir -> $system_cmake (no download)"
   fi
 done
-cmake --version | head -1
+# The image's cmake links trixie's libstdc++, and the LD_LIBRARY_PATH exported above for
+# build_bindgen.py points at the bullseye sysroot, whose libstdc++.so.6 tops out at GLIBCXX_3.4.28.
+# LD_LIBRARY_PATH wins over the default search path, so cmake dies on symbol versions it cannot see:
+#   cmake: .../third_party/llvm-build-tools/debian_bullseye_amd64_sysroot/usr/lib/x86_64-linux-gnu/
+#          libstdc++.so.6: version `GLIBCXX_3.4.32' not found (required by cmake)
+#   ... GLIBCXX_3.4.30, CXXABI_1.3.15, GLIBCXX_3.4.29, CXXABI_1.3.13 ...
+#   Running cmake -GNinja -DCMAKE_C_COMPILER=.../llvm-host-install/bin/clang ...
+#   Failed.                                          (Ungoogled-rust #44, abseil's configure step)
+# Dropping it just for this script is enough: everything hermetic that runs inside it was built
+# against the bullseye sysroot and therefore accepts trixie's newer libstdc++, while cmake needs the
+# opposite. Crubit's own links are static (CXXSTDLIB='' plus GetCxxRuntimeRustFlags) and the smoke
+# test binaries find librustc_driver through the -Clink-args=-Wl,-rpath,$ORIGIN/../lib that
+# GetRustcDriverRpathFlags adds.
+env -u LD_LIBRARY_PATH cmake --version | head -1
 # --out-dir: the default is tempfile.TemporaryDirectory(), i.e. abseil's CMake tree on the
 # container's /tmp; on /build it also lets build_crubit_stamp skip an up to date abseil.
-tools/rust/build_crubit.py --out-dir third_party/rust-toolchain-intermediate/crubit-build
+env -u LD_LIBRARY_PATH tools/rust/build_crubit.py --out-dir third_party/rust-toolchain-intermediate/crubit-build
 
 cp third_party/rust-toolchain/VERSION third_party/rust-toolchain/INSTALLED_VERSION
 # build/src/third_party/rust-toolchain

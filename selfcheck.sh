@@ -168,6 +168,8 @@ echo "ok: $pins CIPD host-tool pins match DEPS at $CHROMIUM_VERSION"
 # CRUBIT_GIT/ABSEIL_GIT carry the domain-substituted placeholder host, which build.rust.sh rewrites.
 grep -qF 'tools/rust/build_crubit.py --out-dir' "$REPO/build.rust.sh" \
   || fail "build.rust.sh must run build_crubit.py, or stage 5 keeps failing at crubit/BUILD.gn"
+grep -qE '^env -u LD_LIBRARY_PATH tools/rust/build_crubit\.py' "$REPO/build.rust.sh" \
+  || fail "build_crubit.py must not inherit the bullseye-sysroot LD_LIBRARY_PATH (Ungoogled-rust #44: cmake 'version GLIBCXX_3.4.32 not found')"
 block=$(sed -n '/^sed -i \\/,/^PY$/p' "$REPO/build.rust.sh")
 [ -n "$block" ] || fail "could not extract the crubit URL block from build.rust.sh"
 d=$(mktemp -d)
