@@ -597,4 +597,131 @@ PY
 [ $? -eq 0 ] || fail "the recursedeps audit above names a dependency stage 2 does not account for"
 echo "ok: every active cipd/gcs dependency of DEPS' recursedeps is installed or explicitly skipped"
 
+# --- 12. every cipd/gcs entry of the ROOT DEPS has a verdict ---------------------------------------
+# Section 11 covers the nested DEPS files. This covers the root one, which is where the -lite tarball's
+# missing binaries come from: ninja reported gperf (#103), esbuild (#104, from devtools' own DEPS),
+# llvm-libclang (#105) and clang-format (#106) one chain at a time, and then Ungoogled-6 #109 died on
+# buildtools/linux64/gn - which no dry run can list, because v8's metagen resolves that path itself
+# (v8/tools/metagen/compile_flags.py, _find_gn) instead of declaring it. So each entry that is active for
+# a linux x64 non-git chrome build gets a verdict below, and the list is generated from DEPS: an entry
+# added or dropped by a bump fails here rather than showing up 18 000 targets into a build.
+#
+# A verdict is either "install:<marker>" - build.2.sh must contain that marker - or a reason it is not
+# needed. The stage-6 "ninja -n -k 0" scan of PR #18 backs the test-data verdicts: what no ninja edge
+# names cannot break the build, and if an edge is ever added the scan says so in 20 seconds.
+d12=$(mktemp -d)
+curl -fsS --retry 3 --retry-delay 2 "$GN_URL_BASE/$CHROMIUM_VERSION/DEPS?format=TEXT" | base64 -d > "$d12/DEPS" \
+  || fail "could not fetch DEPS at $CHROMIUM_VERSION for the section 12 verdict check"
+python3 - "$d12/DEPS" "$REPO/build.2.sh" "$REPO/build.6.sh" <<'PY'
+import re, sys
+
+deps_path, build2, build6 = sys.argv[1], sys.argv[2], sys.argv[3]
+INSTALL = 'install:'
+VERDICTS = {
+    # install:<marker that has to appear in build.2.sh>
+    'buildtools/linux64': INSTALL + 'install -D -m 755 out/Default/gn buildtools/linux64/gn',
+    'buildtools/linux64-format': INSTALL + 'buildtools/linux64-format/clang-format',
+    'third_party/gperf/cipd': INSTALL + 'third_party/gperf/cipd/bin/gperf',
+    'third_party/llvm-libclang': INSTALL + 'third_party/llvm-libclang',
+    'third_party/ninja': INSTALL + 'infra/3pp/tools/ninja/linux-amd64',
+    'third_party/siso/cipd': INSTALL + 'build/siso/linux-amd64',
+    'third_party/typescript/linux-amd64/src': INSTALL + 'chromium/third_party/typescript/linux-amd64',
+    # everything else: why a chrome build does not need the file gclient would have put there
+    'base/tracing/test/data': 'test data for //base tracing tests; no ninja edge in chrome names it',
+    'buildtools/third_party/mold/cipd': 'only with use_mold=true; args.gn links with the lld in '
+                                        'third_party/llvm-build (stage 3)',
+    'components/variations/test_data/cipd': 'variations test data',
+    'third_party/apache-linux': 'prebuilt Apache httpd for net/telemetry test servers',
+    'third_party/checkstyle/cipd': 'java style checker for chromium_presubmit (see the jdk note in '
+                                   'build.2.sh)',
+    'third_party/chromium-bidi/node_modules': 'webdriver bidi, webtesting only',
+    'third_party/cpython3/host': 'the .gn patch sets script_executable = python3 (system); build.2.sh '
+                                 'fails if that patch stops applying',
+    'third_party/cpython3/linux-amd64': 'as above',
+    'third_party/enterprise_companion/chromium_linux64/cipd': 'enterprise companion prebuilt binary, '
+                                                              'not linked into chrome',
+    'third_party/google-java-format/cipd': 'java formatting, presubmit only',
+    'third_party/js_code_coverage/node_modules': 'JS coverage tooling, not part of chrome',
+    'third_party/ktfmt/cipd': 'kotlin formatting, presubmit only',
+    'third_party/llvm-build/Release+Asserts': 'stage 3 unpacks llvm.tar.tz from Ungoogled-llvm',
+    'third_party/node/linux': 'stage 4 runs third_party/node/update_node_binaries',
+    'third_party/node/node_modules': 'the -lite tarball has it (the stage-2 inventory of #145 lists its '
+                                     'packages); nothing fetches it here',
+    'third_party/opus/tests/resources': 'opus test vectors',
+    'third_party/rust-toolchain': 'stage 3 unpacks rust.tar.tz from Ungoogled-rust (with crubit in it)',
+    'third_party/screen-ai/linux': 'screen_ai models; the feature is not built in this configuration',
+    'third_party/subresource-filter-ruleset/data': 'ads ruleset data; no ninja edge names it',
+    'third_party/test_fonts/test_fonts': 'test fonts for layout tests',
+    'third_party/updater/chrome_linux64/cipd': 'GoogleUpdate prebuilt, chrome on linux does not use it',
+    'third_party/updater/chrome_linux64_sans_iid/cipd': 'as above',
+    'third_party/updater/chromium_linux64/cipd': 'as above',
+    'third_party/updater/chromium_linux64_sans_iid/cipd': 'as above',
+    'tools/luci-go': 'CI tooling (cas)',
+    'tools/perf/page_sets/maps_perf_test/dataset': 'telemetry perf dataset',
+    'tools/resultdb': 'CI tooling',
+    'tools/skia_goldctl/linux': 'skia gold CI tool',
+}
+ENV = {'host_os': 'linux', 'host_cpu': 'x64', 'target_cpu': 'x64', 'non_git_source': True,
+       'checkout_linux': True, 'checkout_mac': False, 'checkout_win': False,
+       'checkout_android': False, 'checkout_ios': False, 'checkout_chromeos': False,
+       'checkout_fuchsia': False, 'build_with_chromium': True, 'download_deps': True,
+       'llvm_force_head_revision': False, 'rust_force_head_revision': False}
+
+
+def active(cond):
+    """Entry-level conditions only. Literals are masked while collecting NAMES, so
+    'host_os == "linux"' does not ask for a variable called linux - but the expression that is evaluated
+    is the original, which is how buildtools/linux64 (gn) is correctly seen as active here."""
+    if not cond:
+        return True
+    env = dict(ENV)
+    for name in {n for n in re.findall(r'[A-Za-z_][A-Za-z_0-9.]*', re.sub(r'"[^"]*"', '""', cond))}:
+        env.setdefault(name, None)
+    try:
+        return bool(eval(cond, {'__builtins__': {}}, env))
+    except Exception:
+        return False
+
+
+src = open(deps_path, encoding='utf-8', errors='replace').read()
+found = {}
+for m in re.finditer(r"\n  '([^']+)':\s*\{(.*?)\n  \},", src, re.S):
+    path, body = m.group(1), m.group(2)
+    if not path.startswith('src/'):
+        continue
+    if "'dep_type': 'cipd'" not in body and "'dep_type': 'gcs'" not in body:
+        continue
+    cond = re.search(r"'condition':\s*'([^']*)'", body)
+    if active(cond.group(1) if cond else ''):
+        found[path[len('src/'):]] = re.sub(r'\s+', ' ', cond.group(1) if cond else 'no condition')
+
+problems = []
+for entry in sorted(set(found) - set(VERDICTS)):
+    problems.append('%s: active in DEPS (%s) and has no verdict here' % (entry, found[entry]))
+for entry in sorted(set(VERDICTS) - set(found)):
+    problems.append('%s: has a verdict here but is no longer active in DEPS - drop it' % entry)
+build2_text = open(build2, encoding='utf-8').read()
+for entry, verdict in sorted(VERDICTS.items()):
+    marker = verdict[len(INSTALL):] if verdict.startswith(INSTALL) else None
+    if marker and marker not in build2_text:
+        problems.append('%s: verdict says installed but build.2.sh does not contain %r' % (entry, marker))
+# The one entry that is not a ninja input, so nothing else here would notice it missing: v8's metagen
+# resolves buildtools/linux64/gn by path and falls back to $PATH, which is Ungoogled-6 #109.
+if 'buildtools/linux64' in found and 'buildtools/linux64/gn' not in open(build6, encoding='utf-8').read():
+    problems.append('buildtools/linux64: build.6.sh no longer requires buildtools/linux64/gn, so actions '
+                    'would silently fall back to whatever gn the agent has (#109)')
+installed = [e for e in sorted(set(found) & set(VERDICTS)) if VERDICTS[e].startswith(INSTALL)]
+print('root DEPS entries active for this build: %d (%d installed, %d with a reason)'
+      % (len(found), len(installed), len(found) - len(installed)))
+for entry in installed:
+    print('  install %s' % entry)
+if problems:
+    for p in problems:
+        print('  PROBLEM %s' % p)
+    sys.exit(1)
+PY
+[ $? -eq 0 ] || fail "the root-DEPS verdict table above is incomplete or stale"
+rm -rf "$d12"
+echo "ok: every active cipd/gcs entry of the root DEPS is installed or accounted for"
+
 echo PASS

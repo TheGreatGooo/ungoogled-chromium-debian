@@ -15,6 +15,30 @@ echo "10----------------------------------------------------------------"
 [ -f out/Default/build.ninja ] || { echo "ERROR: out/Default/build.ninja missing - stage 5's gn gen never ran on this tree"; exit 1; }
 "$CC" --version | head -1
 ninja --version
+# gn, checked the way the actions find it.  Build tools that shell out to gn look for it at the DEPS path
+# first and only then fall back to $PATH - v8's metagen does exactly that (v8/tools/metagen/
+# compile_flags.py, _find_gn: "<source-root>/buildtools/<plat>/gn", else shutil.which("gn")).  The -lite
+# tarball has no buildtools/linux64 because DEPS installs it from CIPD
+# ('src/buildtools/linux64': gn/gn/linux-${{arch}} at Var('gn_version'), condition
+# host_os == "linux" and non_git_source), and the agent has a gn of its own, so that is what ran in
+# Ungoogled-6 #109 - 18 839 / 57 881 targets in, on an action whose command line is only python:
+#   [metagen] `gn desc .../out/tmp79wv3v1k //v8:v8_base_without_compiler(...)` failed (exit 1)
+#   ERROR at //.gn:480:5: Assignment had no effect.  You set the variable
+#     "allow_circular_includes_from_allowlist" here and it was unused before it went out of scope.
+# //.gn:479-481 at this tag really does assign that variable and never read it again, and gn's
+# unused-value check is done while parsing, so it depends on the gn BUILD: what stage 5's
+# out/Default/gn accepted for these very args.gn, the agent's gn refused.  Every normal chromium checkout
+# has one gn for both gen and desc; make this tree the same instead of finding out 18 000 targets late.
+echo "gn on PATH (what actions fall back to): $(command -v gn || echo none)"
+for g in buildtools/linux64/gn out/Default/gn; do
+  [ -x "$g" ] && echo "$g: $("$g" --version)" || echo "MISSING: $g"
+done
+[ -x buildtools/linux64/gn ] || { echo "ERROR: no buildtools/linux64/gn.  Actions that resolve gn by path"
+  echo "       (v8 metagen) then use whatever the agent has on PATH, and that is Ungoogled-6 #109."
+  echo "       stage 2 copies its bootstrap gn (out/Default/gn) there."; exit 1; }
+[ "$(buildtools/linux64/gn --version)" = "$(out/Default/gn --version)" ] \
+  || echo "WARNING: buildtools/linux64/gn and out/Default/gn are not the same gn - gn desc inside actions" \
+         "and stage 5's gn gen would disagree about the same //.gn"
 # The tint source generator (third_party/dawn/tools/generate-sources-gn.py) execs dawn's vendored go
 # binary itself, so that go inherits THIS shell's environment.  Left alone it writes its build and module
 # caches under $HOME, which is whatever the Jenkins agent happens to have, and it may reach for the
