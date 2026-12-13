@@ -168,6 +168,22 @@ echo "ok: $pins CIPD host-tool pins match DEPS at $CHROMIUM_VERSION"
 # CRUBIT_GIT/ABSEIL_GIT carry the domain-substituted placeholder host, which build.rust.sh rewrites.
 grep -qF 'tools/rust/build_crubit.py --out-dir' "$REPO/build.rust.sh" \
   || fail "build.rust.sh must run build_crubit.py, or stage 5 keeps failing at crubit/BUILD.gn"
+# --out-dir must expand to an absolute path: build_crubit.py does os.path.join(out_dir, 'abseil-install')
+# without absolutising it, and crubit's build.rs (cargo/build/paths.rs get_env_paths) resolves the
+# resulting relative ABSL_INCLUDE_PATH against the crate directory -> "ERROR: Path
+# '.../abseil-install/include' specified in 'ABSL_INCLUDE_PATH' does not exist." (Ungoogled-rust #46).
+cr_arg=$(sed -n 's|^[^#]*tools/rust/build_crubit\.py --out-dir[[:space:]]\{1,\}\(.*\)$|\1|p' "$REPO/build.rust.sh")
+[ -n "$cr_arg" ] || fail "could not read the --out-dir argument from build.rust.sh"
+d3=$(mktemp -d)
+got=$( cd "$d3" && eval "set -- $cr_arg; printf %s \"\$1\"" )
+case "$got" in
+  /*) ;;
+  *) fail "--out-dir must be absolute, got '$got' from '$cr_arg' (relative => crubit build.rs path panic, #46)" ;;
+esac
+[ "$got" = "$d3/third_party/rust-toolchain-intermediate/crubit-build" ] \
+  || fail "--out-dir should point inside build/src, got '$got'"
+rm -rf "$d3"
+echo "ok: build_crubit.py gets an absolute --out-dir (\$PWD/third_party/rust-toolchain-intermediate/...)"
 grep -qE '^env -u LD_LIBRARY_PATH tools/rust/build_crubit\.py' "$REPO/build.rust.sh" \
   && fail "build_crubit.py must not *drop* LD_LIBRARY_PATH either: the installed cargo needs the sysroot's libssl.so.1.1 (Ungoogled-rust #45)"
 block=$(sed -n '/^sed -i \\/,/^PY$/p' "$REPO/build.rust.sh")
