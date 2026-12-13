@@ -1,13 +1,13 @@
-@@ -46,7 +46,7 @@
- THIRD_PARTY_DIR = os.path.join(CHROMIUM_DIR, 'third_party')
+@@ -62,7 +62,7 @@
  LLVM_DIR = os.path.join(THIRD_PARTY_DIR, 'llvm')
  COMPILER_RT_DIR = os.path.join(LLVM_DIR, 'compiler-rt')
--LLVM_GIT_URL = ('https://chromium.9oo91esource.qjz9zk/external/' +
-+LLVM_GIT_URL = ('https://' +
-                 'github.com/llvm/llvm-project')
+ LLVM_GIT_URL = (
+-  'https://chromium.9oo91esource.qjz9zk/external/' + 'github.com/llvm/llvm-project'
++  'https://' + 'github.com/llvm/llvm-project'
+ )
  LLVM_BOOTSTRAP_DIR = os.path.join(THIRD_PARTY_DIR, 'llvm-bootstrap')
- LLVM_BOOTSTRAP_INSTALL_DIR = os.path.join(THIRD_PARTY_DIR,
-@@ -333,7 +333,8 @@
+ LLVM_BOOTSTRAP_INSTALL_DIR = os.path.join(
+@@ -611,7 +611,8 @@
    if os.path.exists(dirs.src_dir):
      RmTree(dirs.src_dir)
    zip_name = LIBXML2_VERSION + '.tar.gz'
@@ -17,7 +17,7 @@
    os.mkdir(dirs.build_dir)
    os.chdir(dirs.build_dir)
  
-@@ -444,7 +445,7 @@
+@@ -718,7 +719,7 @@
    if os.path.exists(dirs.src_dir):
      RmTree(dirs.src_dir)
    zip_name = ZSTD_VERSION + '.tar.gz'
