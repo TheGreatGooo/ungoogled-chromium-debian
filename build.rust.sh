@@ -96,9 +96,27 @@ native_stdcpp=$(ldconfig -p 2>/dev/null | awk '/libstdc\+\+\.so\.6 \(/{print $NF
 export LD_LIBRARY_PATH="$(dirname "$native_stdcpp")${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
 cmake --version | head -1
-# --out-dir: the default is tempfile.TemporaryDirectory(), i.e. abseil's CMake tree on the
-# container's /tmp; on /build it also lets build_crubit_stamp skip an up to date abseil.
-tools/rust/build_crubit.py --out-dir third_party/rust-toolchain-intermediate/crubit-build
+# --out-dir has to be ABSOLUTE.  The default is tempfile.TemporaryDirectory(), which is; a relative
+# argument is not, and build_crubit.py then builds its paths from it without absolutising them:
+# BuildCppDependencies does abseil_install_dir = os.path.join(out_dir, 'abseil-install') and
+# SetUpCargoEnv does env['ABSL_INCLUDE_PATH'] = os.path.join(abseil_install_dir, 'include'), so crubit's
+# build.rs harness (cargo/build/paths.rs get_env_paths, which panics on !path.exists()) evaluated that
+# relative path against the *crate directory* and every _sys crate died:
+#   thread 'main' panicked at cargo/build/paths.rs:62:17:
+#   ERROR: Path 'third_party/rust-toolchain-intermediate/crubit-build/abseil-install/include'
+#     specified in 'ABSL_INCLUDE_PATH' does not exist.
+#   error: failed to run custom build command for `rs_bindings_from_cc_cc_ir_sys v0.0.0
+#     (.../rust-toolchain-intermediate/crubit/cargo/rs_bindings_from_cc/cc_ir_sys)`   (#46)
+# It is also why #45 and #46 logged doubled paths - abseil installed to
+#   .../rust-toolchain-intermediate/crubit/third_party/rust-toolchain-intermediate/crubit-build/...
+# because CheckoutGitRepo ends with os.chdir(<clone>), and BuildCrubit's one abspath() call (only for
+# target_dir, not for the install dir) therefore resolved "third_party/..." inside the crubit clone.
+# $PWD is build/src (the pushd at the top of this script), so this stays workspace-relative in the
+# job's own terms while being an absolute path to build_crubit.py.  An explicit --out-dir is still worth
+# having over the tempdir default: abseil's CMake tree and crubit's cargo target directory then live on
+# /build next to the tree (63 GB free, per the stage-2 inventory) instead of the container's /tmp, and
+# build_crubit_stamp can skip an up to date abseil on a re-run.
+tools/rust/build_crubit.py --out-dir "$PWD/third_party/rust-toolchain-intermediate/crubit-build"
 
 cp third_party/rust-toolchain/VERSION third_party/rust-toolchain/INSTALLED_VERSION
 # build/src/third_party/rust-toolchain
