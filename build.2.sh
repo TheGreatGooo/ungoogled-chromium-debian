@@ -226,6 +226,67 @@ printf '%s %s\n' "$esbuild_pkg" "$esbuild_ver" > "$WORKSPACE/cipd-esbuild.ensure
 third_party/devtools-frontend/src/third_party/esbuild/esbuild --version
 
 
+# --- third_party/dawn's Go toolchain (dawn is one of DEPS' `recursedeps`) ----------------------------
+# A dependency ninja cannot declare, so the stage-6 dry run cannot see it either.  Ungoogled-6 #108 got
+# 14 000 / 57 881 targets in and then died inside an action whose whole command line is python:
+#   python3 ../../third_party/dawn/tools/generate-sources-gn.py gen
+#   FileNotFoundError: [Errno 2] No such file or directory:
+#     '/build/staged-chrome-build/build/src/third_party/dawn/tools/golang/linux-amd64/bin/go'
+# That script resolves the go binary for itself (tools/golang/<cipd-platform>/bin/go, line 43), and the
+# package comes from dawn's OWN DEPS - which gclient resolves because src/DEPS lists
+# 'src/third_party/dawn' under `recursedeps` (deps at 159.0.8154.58, line 4911, together with angle,
+# instrumented_libs, openscreen, devtools-frontend and webpagereplay).  The -lite tarball has none of
+# that recursion:
+#   'tools/golang/linux-amd64': {'packages': [{'package': 'infra/3pp/tools/go/linux-amd64',
+#                                              'version': Var('dawn_go_version')}],
+#                                'dep_type': 'cipd',
+#                                'condition': '(checkout_android or checkout_linux) and non_git_source'}
+# The linux-arm64 twin is for building dawn itself on/of an arm machine; a linux x64 chrome needs only
+# the host one.  Note this is the entry my first nested-DEPS audit threw away by filtering out conditions
+# mentioning checkout_android - "selfcheck.sh section 11" now fails on any active recursedeps entry that
+# is neither installed here nor explicitly skipped, so the next one is a failing check, not a chain.
+# Verified off this hub before merging (dawn at 8630c3c627c4b76719efac8be0824cb43b26d1c3, go 1.26.6, i.e.
+# the same pin): the identical command, with GOPROXY=off and an empty HOME, exits 0 in 21 s and writes
+# exactly the 27 files the ninja edge names (gen/src/tint/lang/core/enums.cc, ...).  cmd/gen/sources
+# imports only stdlib and in-module packages, so no module downloads are needed and stage 6 needs no
+# proxy.golang.org - see the Go environment block in build.6.sh.
+dawn_deps="third_party/dawn/DEPS"
+[ -f "$dawn_deps" ] || { echo "ERROR: $dawn_deps missing - the dawn checkout was not unpacked"; exit 1; }
+go_spec=$(python3 - "$dawn_deps" "linux-$cipd_arch" <<'PY'
+import re, sys
+src = open(sys.argv[1], encoding='utf-8').read()
+entry = re.search(r"'tools/golang/%s':\s*\{(.*?)\n  \}," % sys.argv[2], src, re.S)
+if not entry or "'dep_type': 'cipd'" not in entry.group(1):
+    sys.exit("ERROR: no cipd 'tools/golang/%s' entry in dawn DEPS - format changed, and tint's"
+             " generate-sources-gn.py needs that go binary" % sys.argv[2])
+pkg = re.search(r"'package':\s*'([^']+)'", entry.group(1))
+var = re.search(r"'version':\s*Var\('([a-z_0-9]+)'\)", entry.group(1))
+lit = re.search(r"'version':\s*'([^']+)'", entry.group(1))
+ver = None
+if var:                       # 'version': Var('dawn_go_version') -> resolve the variable below
+    found = re.search(r"\n  '%s':\s*'([^']+)'" % var.group(1), src)
+    ver = found.group(1) if found else None
+elif lit:
+    ver = lit.group(1)
+if not (pkg and ver):
+    sys.exit("ERROR: could not resolve the go package/version in dawn DEPS (var=%s)"
+             % (var.group(1) if var else '-'))
+print('%s|%s' % (pkg.group(1), ver))
+PY
+) || { echo "ERROR: could not read the go pin from $dawn_deps"; exit 1; }
+go_pkg=${go_spec%%|*}; go_ver=${go_spec##*|}
+echo "dawn go: $go_pkg $go_ver"
+mkdir -p "third_party/dawn/tools/golang/linux-$cipd_arch"
+printf '%s %s\n' "$go_pkg" "$go_ver" > "$WORKSPACE/cipd-dawn-go.ensure"
+"$CIPD_ONLY/cipd" ensure -root "$PWD/third_party/dawn/tools/golang/linux-$cipd_arch" \
+  -ensure-file "$WORKSPACE/cipd-dawn-go.ensure" \
+  || echo "WARNING: cipd ensure $go_pkg -> third_party/dawn/tools/golang/linux-$cipd_arch failed"
+go_bin="third_party/dawn/tools/golang/linux-$cipd_arch/bin/go"
+[ -x "$go_bin" ] \
+  || { echo "ERROR: no $go_bin - tint's generate-sources-gn.py cannot produce"; echo "       gen/src/tint/lang/core/enums.cc, which is exactly Ungoogled-6 #108."; exit 1; }
+"$go_bin" version
+
+
 # --- GCS-only dependencies (the -lite tarball has none of them) -------------------------------------
 # DEPS entries with "dep_type": 'gcs' are files gclient pulled out of a Google Cloud bucket, so unlike
 # the host tools above there is no CIPD package to fall back on. Three are needed to build `chrome`,

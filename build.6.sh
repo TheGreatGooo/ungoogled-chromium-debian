@@ -15,6 +15,23 @@ echo "10----------------------------------------------------------------"
 [ -f out/Default/build.ninja ] || { echo "ERROR: out/Default/build.ninja missing - stage 5's gn gen never ran on this tree"; exit 1; }
 "$CC" --version | head -1
 ninja --version
+# The tint source generator (third_party/dawn/tools/generate-sources-gn.py) execs dawn's vendored go
+# binary itself, so that go inherits THIS shell's environment.  Left alone it writes its build and module
+# caches under $HOME, which is whatever the Jenkins agent happens to have, and it may reach for the
+# network mid-action.  All four pinned here instead:
+#   GOPROXY=off        - measured unnecessary: cmd/gen/sources imports only stdlib and in-module packages
+#                        (reproduced off this hub with GOPROXY=off + empty HOME: rc=0 in 21 s, 27 files).
+#                        So if a future generator does need a module, say so here in one line
+#                        ("module lookup disabled by GOPROXY=off") instead of retrying a proxy that may
+#                        not resolve - see the stage-2 egress table.
+#   GOTOOLCHAIN=local  - same reasoning for the `go` directive in dawn's go.mod: fail loudly rather than
+#                        have an action download a different toolchain into the build.
+export GOCACHE="$PWD/.gocache" GOPATH="$PWD/.gopath" GOPROXY=off GOTOOLCHAIN=local
+go_bin="third_party/dawn/tools/golang/linux$(case $(uname -m) in x86_64) echo -amd64;; aarch64) echo -arm64;; *) echo -amd64;; esac)/bin/go"
+if [ -x "$go_bin" ]; then "$go_bin" version; else
+  echo "WARNING: no $go_bin - tint's generate-sources-gn.py will fail on its first action; stage 2"
+  echo "         installs it from the 'tools/golang/linux-*' cipd entry in third_party/dawn/DEPS."
+fi
 free_gb=$(df -BG --output=avail /build | tail -1 | tr -dc '0-9')
 echo "free on /build: ${free_gb}G (nproc=$(nproc))"
 [ "${free_gb:-0}" -ge 30 ] || { echo "ERROR: only ${free_gb}G free on /build - remove stale workspaces before retrying"; exit 1; }

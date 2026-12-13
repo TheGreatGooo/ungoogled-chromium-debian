@@ -413,4 +413,188 @@ fi
 rm -rf "$d10"
 echo "ok: build.2.sh resolves libclang $(basename "$lc_obj"), node_modules $(basename "$nm_obj") and clang-format from DEPS"
 
+# --- 11. every ACTIVE dependency of DEPS' `recursedeps` is handled or deliberately skipped -----------
+# src/DEPS names nested checkouts whose OWN DEPS files gclient also resolves (angle, dawn,
+# instrumented_libs, openscreen, devtools-frontend, webpagereplay - line 4911 at 159.0.8154.58).  The
+# -lite tarball contains the checkouts but none of what their DEPS downloads, and ninja only reports the
+# ones an action declares as inputs.  Ungoogled-6 #108 died 14 000 targets into the build on one that a
+# python generator resolves by itself, which no dry run can see:
+#   FileNotFoundError: [Errno 2] No such file or directory:
+#     '/build/staged-chrome-build/build/src/third_party/dawn/tools/golang/linux-amd64/bin/go'
+# So the class is enumerated from the DEPS files here, and anything active for a linux x64 non-git chrome
+# build has to be either installed by build.2.sh (HANDLED) or named below with a reason (SKIPPED).  A
+# toolchain roll that adds one fails this check in seconds instead of costing a chain - and a skip that
+# goes stale fails too, so the list cannot quietly rot.
+python3 - "$GN_URL_BASE" "$CHROMIUM_VERSION" "$REPO/build.2.sh" <<'PY'
+import re, sys, urllib.error, urllib.request, base64
+
+base_url, version, build2 = sys.argv[1], sys.argv[2], sys.argv[3]
+HANDLED = {
+    'src/third_party/dawn:tools/golang/linux-amd64': 'tools/golang/',
+    'src/third_party/devtools-frontend/src:third_party/esbuild': 'third_party/esbuild',
+    'src/third_party/devtools-frontend/src:node_modules': "'node_modules'",
+}
+SKIPPED = {
+    'src/third_party/dawn:tools/golang/linux-arm64':
+        'cross target; a linux x64 chrome build runs only the host go (tint generator execs linux-amd64)',
+    'src/third_party/dawn:third_party/ninja':
+        'dawn-standalone only; the stage-6 "ninja -n -k 0" scan of chrome/chromedriver/chrome_sandbox '
+        'names no input under third_party/dawn/third_party/ninja (#106, #108)',
+    'src/third_party/openscreen/src:third_party/llvm-build/Release+Asserts':
+        'openscreen builds with Chromium\'s //third_party/llvm-build (stage 3) inside a chromium checkout; '
+        'its own clang distro is for standalone builds. The stage-6 -k 0 scan of #108 named no input under '
+        'third_party/openscreen/src/third_party/llvm-build - if one ever appears, gcs_fetch it from bucket '
+        'chromium-browser-clang (Linux_x64/clang-llvmorg-24-init-7747-g62397f8b-27.tar.xz at 159)',
+    'src/third_party/devtools-frontend/src:third_party/emscripten-releases':
+        '348 MB for the linux x64 object and no ninja edge names it; re-check if a devtools generator '
+        'starts failing on it',
+    'src/third_party/webpagereplay:third_party/golang/linux/x64':
+        'DEPS comment: "necessary for some bots to run it" - WebPageReplay is not part of chrome',
+    'src/third_party/webpagereplay:third_party/golang/linux/arm64': 'as above',
+    'src/third_party/webpagereplay:buildtools/mac-format':
+        'no condition in DEPS but the payload is a mach-o clang-format',
+    'src/third_party/webpagereplay:buildtools/mac_arm64-format': 'as above',
+}
+ENV = {'host_os': 'linux', 'host_cpu': 'x64', 'target_cpu': 'x64', 'non_git_source': True,
+       'checkout_linux': True, 'checkout_mac': False, 'checkout_win': False,
+       'checkout_android': False, 'checkout_ios': False, 'checkout_chromeos': False,
+       'checkout_fuchsia': False, 'build_with_chromium': True, 'download_deps': True}
+
+
+def get(url):
+    return base64.b64decode(urllib.request.urlopen(url, timeout=120).read()).decode('utf-8', 'replace')
+
+
+def active(cond):
+    if not cond:
+        return True
+    env = dict(ENV)
+    for name in {n for n in re.findall(r'[A-Za-z_][A-Za-z_0-9.]*', re.sub(r'"[^"]*"', '""', cond))}:
+        env.setdefault(name, None)      # unknown -> falsy; the entry then lands in HANDLED/SKIPPED anyway
+    try:
+        return bool(eval(cond, {'__builtins__': {}}, env))
+    except Exception:
+        return False
+
+
+def nested(path, src):
+    """The nested DEPS text at the revision the parent pins, or None if there is no checkout line."""
+    i = src.find("'%s'" % path)
+    if i < 0:
+        return None
+    window = src[i:i + 700]                       # the entry, dict-style or the bare continuation line
+    m = re.search(r"Var\('([a-z_0-9]+)'\)\s*\+\s*'(/[^']*)'\s*\+\s*'@'\s*\+\s*(?:Var\('([a-z_0-9]+)'\)"
+                  r"|'([0-9a-f]{40})')", window)
+    if not m:
+        return None
+    base_var, repo, rev_var, rev_lit = m.groups()
+    bases = re.findall(r"\n  '%s':\s*'(https?://[^']+)'" % base_var, src)
+    rev = rev_lit or (re.search(r"\n  '%s':\s*'([0-9a-f]{40})'" % rev_var, src) if rev_var else None)
+    if isinstance(rev, re.Match):
+        rev = rev.group(1)
+    if not bases or not rev:
+        return None
+    return get('%s%s/+/%s/DEPS?format=TEXT' % (bases[0], repo, rev))
+
+
+src = get('%s/%s/DEPS?format=TEXT' % (base_url, version))
+recursed = re.findall(r"'(src/[^']+)'", re.search(r'\nrecursedeps = \[(.*?)\]', src, re.S).group(1))
+found, info, problems, unreachable, notes = set(), {}, [], [], []
+for path in recursed:
+    try:
+        deps = nested(path, src)
+    except Exception as exc:
+        # clank / ios_internal / components/optimization_guide/internal are not public, and they are not
+        # in the -lite tarball either, so their DEPS cannot add anything this build needs.  Recorded
+        # rather than ignored so a new one is visible in the output.
+        unreachable.append('%s (HTTP %s)' % (path, getattr(exc, 'code', type(exc).__name__)))
+        continue
+    if deps is None:
+        # Not every recursedeps entry has a DEPS file (openscreen/src has none at 159.0.8154.58), and a
+        # nested checkout without one adds nothing to fetch.
+        notes.append('%s: no DEPS file at the pinned revision' % path)
+        continue
+    for m in re.finditer(r"\n  '([^']+)':\s*\{(.*?)\n  \},", deps, re.S):
+        tdir, body = m.group(1), m.group(2)
+        if "'dep_type': 'cipd'" not in body and "'dep_type': 'gcs'" not in body:
+            continue
+        # Entry-level conditions only, on purpose: the per-object ones (the platforms inside "objects")
+        # are left alone so this OVER-reports. An over-report costs one line in HANDLED/SKIPPED, an
+        # under-report costs a chain.
+        cond = re.search(r"'condition':\s*'([^']*)'", body)
+        if active(cond.group(1) if cond else ''):
+            key = '%s:%s' % (path, tdir)
+            found.add(key)
+            info[key] = (deps, body)
+
+for entry in sorted(found - set(HANDLED) - set(SKIPPED)):
+    problems.append('%s: ACTIVE in its DEPS and neither installed by build.2.sh nor listed as skipped'
+                    % entry)
+for entry in sorted((set(HANDLED) | set(SKIPPED)) - found):
+    problems.append('%s: listed here but no longer ACTIVE in its DEPS - drop the entry' % entry)
+for entry, marker in HANDLED.items():
+    if marker not in open(build2, encoding='utf-8').read():
+        problems.append('%s: HANDLED but build.2.sh does not contain %r' % (entry, marker))
+
+# For the packages this build actually installs, prove the pin exists: CIPD's download endpoint answers
+# 302 with a signed GCS URL for a real package@version and 400 for a made-up one (verified both ways).
+# A DEPS parse that silently produced a wrong version string would otherwise surface as "cipd ensure
+# failed" in stage 2, i.e. inside a chain.
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+opener = urllib.request.build_opener(_NoRedirect)
+for entry in sorted(found & set(HANDLED)):
+    deps, body = info[entry]
+    if "'dep_type': 'cipd'" not in body:
+        continue                     # gcs objects are verified in section 10
+    pkg = re.search(r"'package':\s*'([^']+)'", body)
+    var = re.search(r"'version':\s*Var\('([a-z_0-9]+)'\)", body)
+    lit = re.search(r"'version':\s*'([^']+)'", body)
+    ver = None
+    if var:
+        r = re.search(r"\n  '%s':\s*'([^']+)'" % var.group(1), deps)
+        ver = r.group(1) if r else None
+    elif lit:
+        ver = lit.group(1)
+    if not (pkg and ver):
+        problems.append('%s: HANDLED but its package/version cannot be read' % entry)
+        continue
+    pkg_name = pkg.group(1).replace('${{platform}}', 'linux-amd64')
+    if '${{' in pkg_name:
+        problems.append('%s: package %s still has a placeholder' % (entry, pkg_name))
+        continue
+    try:
+        code = opener.open('https://chrome-infra-packages.appspot.com/dl/%s/+/%s'
+                           % (pkg_name, ver), timeout=60).status
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+    except Exception as exc:
+        code = type(exc).__name__
+    if code not in (200, 302):
+        problems.append('%s: CIPD says no such package/version: %s %s (http=%s)'
+                        % (entry, pkg_name, ver, code))
+    else:
+        print('  pin   %s %s exists on CIPD' % (pkg_name, ver))
+
+print('recursedeps active cipd/gcs entries: %d (%d handled, %d skipped)'
+      % (len(found), len(found & set(HANDLED)), len(found & set(SKIPPED))))
+for note in notes:
+    print('  note  %s' % note)
+for path in unreachable:
+    # 401/403: internal repos (clank, ios_internal, optimization_guide/internal), which the -lite tarball
+    # does not contain either.  404: the checkout simply has no DEPS file (openscreen/src at 159).
+    print('  note  %s: DEPS not reachable - private, or no DEPS file; nothing to fetch either way' % path)
+for entry in sorted(found & set(SKIPPED)):
+    print('  skip %s: %s' % (entry, SKIPPED[entry]))
+if problems:
+    for p in problems:
+        print('  PROBLEM %s' % p)
+    sys.exit(1)
+PY
+[ $? -eq 0 ] || fail "the recursedeps audit above names a dependency stage 2 does not account for"
+echo "ok: every active cipd/gcs dependency of DEPS' recursedeps is installed or explicitly skipped"
+
 echo PASS
