@@ -56,4 +56,24 @@ rm "$ws/buildtools/linux64/gn"
 resolve "$ws" >/dev/null && fail "must fail when no gn exists"
 rm -rf "$ws"
 echo "ok: stage-5 picks out/Default/gn, falls back to buildtools/linux64/gn, fails when absent"
+
+# --- 5. build.2.sh cipd + gn bootstrap block --------------------------------
+# Ungoogled-2 #123: depot_tools' bootstrap/bootstrap.py needs --bootstrap-name (it installs
+# depot_tools' own python), so cipd never appeared and the gn bootstrap never ran.
+block=$(sed -n '/^if ! command -v cipd/,/produced no out\/Default\/gn/p' "$REPO/build.2.sh")
+[ -n "$block" ] || fail "could not extract the cipd/gn block from build.2.sh"
+grep -q 'DEPOT_TOOLS_UPDATE=0' "$REPO/build.2.sh" || fail "DEPOT_TOOLS_UPDATE=0 missing"
+grep -qE 'python3 +"?\$?\{?WORKSPACE\}?/depot_tools/bootstrap/bootstrap\.py' "$REPO/build.2.sh" \
+  && fail "build.2.sh still calls depot_tools bootstrap/bootstrap.py"
+run_block() { ( cd "$1/build/src" && WORKSPACE="$1" PATH="$1/stub:/usr/bin:/bin" bash -c "set -e; $block" ); }
+ws=$(mktemp -d); mkdir -p "$ws/stub" "$ws/build/src/out/Default" "$ws/build/src/tools/gn/bootstrap"
+printf '#!/bin/sh\necho "stub cipd $*"\n' > "$ws/stub/cipd"; chmod +x "$ws/stub/cipd"
+printf '#!/bin/sh\nexit 3\n' > "$ws/build/src/tools/gn/bootstrap/bootstrap.py"; chmod +x "$ws/build/src/tools/gn/bootstrap/bootstrap.py"
+out=$(run_block "$ws" 2>&1); rc=$?
+[ $rc -ne 0 ] || fail "block must fail when the gn bootstrap fails"
+echo "$out" | grep -q 'stage 2 gn bootstrap failed' || fail "block must report a usable error, got: $out"
+printf '#!/bin/sh\ntouch out/Default/gn; chmod +x out/Default/gn\n' > "$ws/build/src/tools/gn/bootstrap/bootstrap.py"
+run_block "$ws" > /dev/null 2>&1 || fail "block must succeed when gn is produced"
+rm -rf "$ws"
+echo "ok: stage-2 cipd block fails loudly when gn is not built and passes when it is"
 echo "PASS"
