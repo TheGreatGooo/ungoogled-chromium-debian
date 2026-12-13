@@ -1,6 +1,34 @@
 #!/bin/bash
 set -ex
 echo "2----------------------------------------------------------------"
+# This one line is the reason most of the "missing dependency" work in this script exists.  It does two
+# jobs (utils/prune_binaries.py):
+#   1. prune_dirs(): deletes the *contents* of 163 hardcoded CONTINGENT_PATHS directories, among them
+#      every host build tool the archive ships - buildtools/linux64/ (gn), third_party/gperf/cipd/,
+#      third_party/ninja/, third_party/typescript/linux-amd64/, third_party/siso/, third_party/siso/cipd/,
+#      buildtools/linux64-format/, third_party/llvm-libclang/, third_party/llvm-build/,
+#      third_party/rust-toolchain/, third_party/node/linux/, third_party/cpython3/,
+#      third_party/dawn/tools/golang/, third_party/devtools-frontend/src/third_party/esbuild/.
+#      It keeps only .gn/.gni/.grd/.grdp/.isolate/.pydeps (KEEP_SUFFIXES) plus two KEEP_FILES.
+#   2. prune_files(): deletes the 11 755 individual files of pruning.list.
+# So the -lite archive is NOT the thing that lacks these binaries - chromium-159.0.8154.58-lite.tar.xz
+# does ship buildtools/linux64/gn (9 173 008 B, mode 755), third_party/gperf/cipd/bin/gperf (493 032 B),
+# third_party/ninja/ninja (416 480 B), the devtools esbuild (15 936 062 B), typescript (127 files).  It
+# does not ship third_party/llvm-libclang, dawn's tools/golang, cpython3, node/linux, llvm-build or
+# rust-toolchain - those have to come from CIPD/GCS or from the llvm/rust jobs.  The full per-entry table
+# (archive members x CONTINGENT_PATHS x DEPS, all three read out of the real files) is in
+# workspace/research/ungoogled-jenkins-pipeline-failure.md.
+# Two things to know about this call:
+#   * Its log lines "INFO: Exists|Absent: <path>" are useless: prune_dirs() tests Path(cpath).exists()
+#     relative to the *cwd* while pruning unpack_root / cpath (prune_binaries.py:277 vs :278), so from the
+#     job workspace every path reports "Absent" whatever the tree contains.  Do not conclude anything
+#     about the archive from them; the inventory at the end of this script is the one that is true.
+#   * --keep-contingent-paths turns step 1 off, which would restore the archive's gn/gperf/ninja/
+#     typescript/esbuild/clang-format in one flag (and ~100 MB more tree).  Not used: stage 6's disk
+#     margin is the binding constraint (45 G free, a symbol_level=0 build wants 25-35 G), and the
+#     restores below are already green.  If CIPD/GCS egress ever dies, that flag - or extracting the
+#     needed members out of build/download_cache/chromium-<ver>-lite.tar.xz, which downloads.py has
+#     already hash-verified - is the offline way to get every tool except the six listed as unshipped.
 ./utils/prune_binaries.py build/src pruning.list
 echo "3----------------------------------------------------------------"
 ./utils/patches.py apply build/src patches
@@ -146,15 +174,19 @@ python3 -m py_compile tools/rust/build_rust.py tools/rust/build_bindgen.py tools
 # straight out of this tarball.
 cp tools/rust/build_rust.py.orig tools/rust/build_rust.py
 # --- DEPS host tools (CIPD) -----------------------------------------------------------------------
-# chromium-<ver>-lite.tar.xz ships no binaries, and every host tool DEPS installs through CIPD is
-# conditioned on non_git_source: gclient would have fetched them, this tarball does not have them, so
-# ninja dies one dependency per 20-minute chain, e.g. Ungoogled-6 #103 (the last stage-5-green run)
+# The prune call above empties CONTINGENT_PATHS, which takes out every host tool the archive shipped, and
+# the ones it did not ship were already gone (their DEPS entries are conditioned on non_git_source, so
+# gclient would have fetched them and the -lite tarball excludes them).  Either way the tree has no tools,
+# and ninja dies one dependency per 20-minute chain, e.g. Ungoogled-6 #103 (the last stage-5-green run)
 #   ninja: error: '../../third_party/gperf/cipd/bin/gperf', needed by
 #     'gen/third_party/blink/renderer/core/css/parser/at_rule_descriptors.cc', missing and no known
 #     rule to make it
 # Below are the linux-x64 entries of DEPS at 159.0.8154.58 as "target dir|package|version" with
 # ${{platform}} resolved. "bash selfcheck.sh" (section 7) re-checks every pin against DEPS, so a
-# Chromium bump fails there in seconds instead of here after 20 minutes. Left out on purpose:
+# Chromium bump fails there in seconds instead of here after 20 minutes.  (CIPD is a little wasteful for
+# gperf/ninja/typescript, whose copies the archive had before prune took them - see the note on the prune
+# call.  Wasteful, but proven on this node, so it stays.)
+#   Left out on purpose:
 #   third_party/jdk/current  - DEPS: "Needed on Linux for use on chromium_presubmit (for checkstyle)"
 #   third_party/cpython3/*   - stage 2 symlinks the system python instead (see the .gn patch above)
 #   third_party/node/*       - stage 4 runs third_party/node/update_node_binaries
@@ -173,12 +205,17 @@ TOOLS
 # gperf is not insurance, the blink idl/parser generators run it for `chrome`, so stop here rather
 # than let stage 6 rediscover it. The others above only warn.
 [ -x third_party/gperf/cipd/bin/gperf ] \
-  || { echo "ERROR: no third_party/gperf/cipd/bin/gperf - the -lite tarball has no host tools and cipd could not supply one (no egress to chrome-infra-packages.appspot.com?)"; exit 1; }
+  || { echo "ERROR: no third_party/gperf/cipd/bin/gperf - prune_binaries.py emptied the directory and cipd could not refill it (no egress to chrome-infra-packages.appspot.com?)"
+       echo "       the archive has it (cwd is build/src): ../build/download_cache/chromium-*-lite.tar.xz"
+       exit 1; }
 # --- buildtools/linux64/gn: the one host tool that is not a ninja input ------------------------------
-# DEPS gets gn from CIPD, so a binary (non-git) checkout always has it and the tarball does not:
+# DEPS gets gn from CIPD, so a binary (non-git) checkout always has it:
 #   'src/buildtools/linux64': {'packages': [{'package': 'gn/gn/linux-${{arch}}',
 #                                            'version': Var('gn_version')}],
 #                              'dep_type': 'cipd', 'condition': 'host_os == "linux" and non_git_source'}
+# and this tree has no file there because the prune call at the top of this script empties
+# CONTINGENT_PATHS 'buildtools/linux64/' - even though chromium-159.0.8154.58-lite.tar.xz ships
+# buildtools/linux64/gn at 9 173 008 bytes mode 755 (checked in the archive stage 1 downloaded).
 # Nothing breaks in stage 5 because that uses this script's own bootstrap build (out/Default/gn, above).
 # It breaks in stage 6, inside an action, because build tools that need gn look for it at the DEPS path
 # and then fall back to $PATH - v8's metagen (tools/metagen/compile_flags.py, _find_gn) does exactly
@@ -191,8 +228,9 @@ TOOLS
 # when the value is unused AT RUN TIME, so it is version- AND arg-dependent: whatever gn was on the
 # agent's PATH (buildtools/linux64/ is absent, so _find_gn took its shutil.which("gn") fallback) rejected
 # what out/Default/gn accepted.  The invariant every other chromium build has is "one gn for gen and for
-# desc", so restore it with the binary this tree was configured by - same source this tarball carries
-# (buildtools/third_party/gn at DEPS' gn checkout), no download, byte-identical to stage 5's:
+# desc", so restore it with the binary this script just built: gn's source at 159 is in the tree itself
+# (tools/gn, bootstrapped above - the gn checkout that git checkouts pull via DEPS is gone), so
+# out/Default/gn is this version's gn, byte-identical to what stage 5 runs, and copying needs no download.
 echo "gn on the agent PATH (before): $(command -v gn || echo 'none')"
 echo "  PATH gn version: $(gn --version 2>&1 | head -1)"
 install -D -m 755 out/Default/gn buildtools/linux64/gn
@@ -540,21 +578,17 @@ df -h /build 2>/dev/null | tail -1
 for tool in gperf ninja java node npx tsc cmake python3 unzip xz patch pigz git clang clang++ lld mold; do
   printf '%-8s %s\n' "$tool" "$(command -v "$tool" 2>/dev/null || echo MISSING)"
 done
-for dir in third_party/gperf/cipd third_party/ninja third_party/siso/cipd third_party/typescript \
-           third_party/node third_party/node/linux third_party/node/node_modules \
-           third_party/llvm-build Release third_party/rust-toolchain; do
-  printf '%-38s %s\n' "$dir" "$(ls "$dir" 2>/dev/null | head -5 | tr '\n' ' ')"
-  [ -d "$dir" ] || echo "$dir -> absent"
-done
 # --- every cipd/gcs entry DEPS would have gclient fetched, present or not ---------------------------
-# The -lite tarball carries none of the binaries and only some of the data, and ninja reports only the
-# missing ones an action declares as inputs - one per chain (#103 gperf, #104 esbuild, #105 llvm-libclang,
-# #106 clang-format).  gn (#109) went further: a tool an action resolves by path at RUN time is not a
-# ninja input at all, so no dry run can list it.  This prints the reality for every entry that is active
-# for a linux x64 non-git build, so the answer to "was it there?" is one grep instead of one chain.  The
-# verdict for each (installed here / another stage / not part of chrome) is in selfcheck.sh section 12.
+# ninja reports only the missing dependencies an action declares as inputs, one per chain (#103 gperf,
+# #104 esbuild, #105 llvm-libclang, #106 clang-format), and gn (#109) went further still: a tool an
+# action resolves by path at RUN time is not a ninja input at all, so no dry run can list it.  This
+# prints the reality for every entry active for a linux x64 non-git build, and says WHY each missing one
+# is missing - emptied by prune_binaries.py CONTINGENT_PATHS (the archive had it) or never shipped by the
+# archive (so only CIPD/GCS/the llvm and rust jobs can supply it).  "Was it there?" and "where do I get
+# it from?" become one grep instead of one 45-minute chain.  The verdict for each (installed here /
+# another stage / not part of chrome) is in selfcheck.sh section 12.
 python3 - <<'PY' || echo "WARNING: the DEPS inventory failed - not a build failure"
-import os, re, sys
+import os, re
 
 src = open('DEPS', encoding='utf-8', errors='replace').read()
 # The build's own settings, from args.gn and this build's host: conditions in DEPS are python and are
@@ -582,6 +616,39 @@ def active(cond):
 
 
 rows, absent = [], []
+# utils/prune_binaries.py, from the ungoogled-chromium checkout the job's Git SCM put around build/src
+# (cwd here is build/src, and line 4 of this script ran ../utils/prune_binaries.py).  Anything under one
+# of its CONTINGENT_PATHS had its contents deleted; anything else that is missing was never in the
+# archive at all.  That distinction decides whether the fix is "restore it (from CIPD, GCS or the
+# download cache)" or "the build does not need it", so print it instead of making the next reader open
+# prune_binaries.py at 2 a.m.
+prune_rules = ()
+for prune_src in ('../utils/prune_binaries.py', '../../utils/prune_binaries.py'):
+    try:
+        with open(prune_src, encoding='utf-8', errors='replace') as handle:
+            rules = re.search(r'CONTINGENT_PATHS = \((.*?)\n\)', handle.read(), re.S)
+        prune_rules = tuple(re.findall(r"'([^']+)'", rules.group(1))) if rules else ()
+        break
+    except OSError:
+        continue
+
+
+def pruned_by(rel):
+    """Every CONTINGENT_PATHS entry ends in '/' and prune_binaries.py deletes the *contents* of that one
+    directory, so test the rule as given: rstrip('/') would make 'buildtools/linux64/' match
+    'buildtools/linux64-format' too, and those two are different DEPS packages (gn and clang-format).
+    A rule may also sit *inside* rel - third_party/screen-ai/linux has only the rule
+    'third_party/screen-ai/linux/resources/', and the archive's 11 files are under resources/, so prune is
+    still why that directory looks empty. Hence the second pass."""
+    for rule in prune_rules:
+        if rel == rule.rstrip('/') or rel.startswith(rule):
+            return rule.rstrip('/')
+    for rule in prune_rules:
+        if rule.rstrip('/').startswith(rel + '/'):
+            return rule.rstrip('/') + ' - only this subdirectory'
+    return None
+
+
 for m in re.finditer(r"\n  '([^']+)':\s*\{(.*?)\n  \},", src, re.S):
     path, body = m.group(1), m.group(2)
     kind = 'cipd' if "'dep_type': 'cipd'" in body else ('gcs' if "'dep_type': 'gcs'" in body else None)
@@ -593,12 +660,20 @@ for m in re.finditer(r"\n  '([^']+)':\s*\{(.*?)\n  \},", src, re.S):
     rel = path[len('src/'):]
     megabytes = sum(int(s) for s in re.findall(r"'size_bytes':\s*(\d+)", body)) // (1024 * 1024)
     have = os.path.isdir(rel) or os.path.exists(rel)
-    rows.append('%-52s %-4s %6s MB  %s' % (rel, kind, megabytes or '-',
-                                           'present' if have else 'ABSENT'))
+    if have:
+        status = 'present'
+    else:
+        rule = pruned_by(rel)
+        # No prune rule means the archive had nothing there either: every DEPS-populated directory the
+        # archive ships is in CONTINGENT_PATHS (checked entry by entry against the archive index for
+        # 159.0.8154.58, table in workspace/research/ungoogled-jenkins-pipeline-failure.md).
+        status = ('ABSENT, emptied by prune_binaries.py (%s)' % rule if rule
+                  else 'ABSENT, no prune rule - the archive ships it neither')
+    rows.append('%-52s %-4s %6s MB  %s' % (rel, kind, megabytes or '-', status))
     if not have:
         absent.append(rel)
-print('=== DEPS entries active for this build: %d, missing from the tree: %d ==='
-      % (len(rows), len(absent)))
+print('=== DEPS entries active for this build: %d, missing from the tree: %d (prune rules: %d) ==='
+      % (len(rows), len(absent), len(prune_rules)))
 for line in sorted(rows):
     print('  ' + line)
 PY

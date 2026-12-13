@@ -17,14 +17,16 @@ echo "10----------------------------------------------------------------"
 ninja --version
 # gn, checked the way the actions find it.  Build tools that shell out to gn look for it at the DEPS path
 # first and only then fall back to $PATH - v8's metagen does exactly that (v8/tools/metagen/
-# compile_flags.py, _find_gn: "<source-root>/buildtools/<plat>/gn", else shutil.which("gn")).  The -lite
-# tarball has no buildtools/linux64 because DEPS installs it from CIPD
-# ('src/buildtools/linux64': gn/gn/linux-${{arch}} at Var('gn_version'), condition
-# host_os == "linux" and non_git_source), and the agent has a gn of its own, so that is what ran in
-# Ungoogled-6 #109 - 18 839 / 57 881 targets in, on an action whose command line is only python:
-#   [metagen] `gn desc .../out/tmp79wv3v1k //v8:v8_base_without_compiler(...)` failed (exit 1)
-#   ERROR at //.gn:480:5: Assignment had no effect.  You set the variable
-#     "allow_circular_includes_from_allowlist" here and it was unused before it went out of scope.
+# compile_flags.py, _find_gn: "<source-root>/buildtools/<plat>/gn", else shutil.which("gn"), and metagen
+# passes --source-root ../../).  DEPS installs that path from CIPD ('src/buildtools/linux64':
+# gn/gn/linux-${{arch}} at Var('gn_version'), condition host_os == "linux" and non_git_source), and
+# build.2.sh's prune step empties it (utils/prune_binaries.py CONTINGENT_PATHS 'buildtools/linux64/'),
+# leaving metagen to run whatever gn the agent has on PATH.  That is what happened in Ungoogled-6 #109,
+# 18 839 / 57 881 targets in, on an action whose command line is only python:
+#   [metagen] `gn desc .../out/tmp79wv3v1k //v8:v8_base_without_compiler(//build/toolchain/linux/unbundle:default)` failed (exit 1). Is the target part of that toolchain's build?
+#   ERROR at //.gn:480:5: Assignment had no effect.
+#     You set the variable "allow_circular_includes_from_allowlist" here and it was unused before it went
+#     out of scope.
 # //.gn:479-481 at this tag really does assign that variable and never read it again, and gn's
 # unused-value check is done while parsing, so it depends on the gn BUILD: what stage 5's
 # out/Default/gn accepted for these very args.gn, the agent's gn refused.  Every normal chromium checkout
