@@ -18,4 +18,21 @@ ninja --version
 free_gb=$(df -BG --output=avail /build | tail -1 | tr -dc '0-9')
 echo "free on /build: ${free_gb}G (nproc=$(nproc))"
 [ "${free_gb:-0}" -ge 30 ] || { echo "ERROR: only ${free_gb}G free on /build - remove stale workspaces before retrying"; exit 1; }
+# One dry run, then the real build.  ninja reports a missing build input in about a second but stops at
+# the FIRST one, and each retry costs a chain: #103 was gperf, #104 was
+#   ninja: error: '../../third_party/devtools-frontend/src/third_party/esbuild/esbuild', needed by
+#     'gen/third_party/devtools-frontend/src/front_end/third_party/lighthouse/report/report.js',
+#     missing and no known rule to make it
+# With -k 0 ninja keeps planning past the first error, so -n (plan, execute nothing) lists every edge
+# whose input is neither present nor producible - the whole "-lite tarball carries no host binaries"
+# class in one 20-second run instead of one per chain.  The errors go to stderr while a dry run echoes
+# ~1.5 M command lines on stdout, hence "2>&1 >/dev/null" (stderr into the pipe, stdout discarded).
+missing=$(ninja -C out/Default -n -k 0 chrome chromedriver chrome_sandbox 2>&1 >/dev/null \
+          | grep "missing and no known rule to make it" | sed 's/^ninja: error: //' | sort -u)
+if [ -n "$missing" ]; then
+  echo "ERROR: build inputs missing from the tree - stage 2 must supply them (CIPD host tools, see the"
+  echo "       '--- DEPS host tools (CIPD)' block):"
+  printf '%s\n' "$missing"
+  exit 1
+fi
 ninja -C out/Default chrome chromedriver chrome_sandbox

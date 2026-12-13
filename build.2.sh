@@ -174,6 +174,56 @@ TOOLS
 # than let stage 6 rediscover it. The others above only warn.
 [ -x third_party/gperf/cipd/bin/gperf ] \
   || { echo "ERROR: no third_party/gperf/cipd/bin/gperf - the -lite tarball has no host tools and cipd could not supply one (no egress to chrome-infra-packages.appspot.com?)"; exit 1; }
+# --- devtools-frontend's own DEPS: esbuild ---------------------------------------------------------
+# esbuild is in neither DEPS list above nor Chromium's DEPS (grep for it there finds nothing), and the
+# first run that ever reached ninja needed it:
+#   ninja: error: '../../third_party/devtools-frontend/src/third_party/esbuild/esbuild', needed by
+#     'gen/third_party/devtools-frontend/src/front_end/third_party/lighthouse/report/report.js',
+#     missing and no known rule to make it                          (Ungoogled-6 #104)
+# It comes from the devtools-frontend checkout's own DEPS, same "condition: non_git_source" reason the
+# main one's host tools are missing:
+#   'third_party/esbuild': {'packages': [{'package': 'infra/3pp/tools/esbuild/${{platform}}',
+#                                        'version': 'version:3@0.28.2.chromium.2'}],
+#                           'dep_type': 'cipd', 'condition': 'non_git_source'}
+# Read the pin out of that file rather than copying it here: it is the file that defines the
+# requirement, so a devtools roll changes the version without touching this script, and a format change
+# fails at once instead of ninja missing the binary two hours later.
+dtfe_deps="third_party/devtools-frontend/src/DEPS"
+[ -f "$dtfe_deps" ] || { echo "ERROR: $dtfe_deps missing - the devtools-frontend checkout was not unpacked"; exit 1; }
+case "$(uname -m)" in
+  x86_64)  cipd_arch=amd64 ;;
+  aarch64) cipd_arch=arm64 ;;
+  *)       cipd_arch="$(uname -m)" ;;
+esac
+esbuild_spec=$(python3 - "$dtfe_deps" "linux-$cipd_arch" <<'PY'
+import re, sys
+src = open(sys.argv[1], encoding='utf-8').read()
+entry = re.search(r"'third_party/esbuild'\s*:\s*\{(.*?)\n  \},", src, re.S)
+if not entry or "'dep_type': 'cipd'" not in entry.group(1):
+    sys.exit("ERROR: no cipd 'third_party/esbuild' entry in devtools-frontend DEPS - format changed, "
+             "and stage 6 needs that binary for the lighthouse report generator")
+pkg = re.search(r"'package':\s*'([^']+)'", entry.group(1))
+ver = re.search(r"'version':\s*'([^']+)'", entry.group(1))
+if not pkg or not ver:
+    sys.exit("ERROR: the 'third_party/esbuild' cipd entry has no package/version - format changed")
+print('%s|%s' % (pkg.group(1).replace('${{platform}}', sys.argv[2]), ver.group(1)))
+PY
+) || { echo "ERROR: could not read the esbuild pin from $dtfe_deps"; exit 1; }
+esbuild_pkg=${esbuild_spec%%|*}
+esbuild_ver=${esbuild_spec##*|}
+echo "esbuild: $esbuild_pkg $esbuild_ver"
+case "$esbuild_pkg" in
+  *'${{'*) { echo "ERROR: the esbuild package name still carries a \${{platform}} placeholder"; exit 1; } ;;
+esac
+mkdir -p third_party/devtools-frontend/src/third_party/esbuild
+printf '%s %s\n' "$esbuild_pkg" "$esbuild_ver" > "$WORKSPACE/cipd-esbuild.ensure"
+"$CIPD_ONLY/cipd" ensure -root "$PWD/third_party/devtools-frontend/src/third_party/esbuild" \
+  -ensure-file "$WORKSPACE/cipd-esbuild.ensure" \
+  || echo "WARNING: cipd ensure $esbuild_pkg -> third_party/devtools-frontend/src/third_party/esbuild failed"
+[ -x third_party/devtools-frontend/src/third_party/esbuild/esbuild ] \
+  || { echo "ERROR: no third_party/devtools-frontend/src/third_party/esbuild/esbuild - the ninja edge for"; echo "       gen/third_party/devtools-frontend/src/front_end/third_party/lighthouse/report/report.js has no";
+       echo "       rule to make it without it, which is exactly Ungoogled-6 #104."; exit 1; }
+third_party/devtools-frontend/src/third_party/esbuild/esbuild --version
 
 
 # --- diagnostics only, nothing here fails the build ---------------------------------------------

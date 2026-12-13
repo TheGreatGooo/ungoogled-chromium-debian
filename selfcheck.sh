@@ -275,4 +275,47 @@ mv "$ldt/bin/ldconfig" "$ldt/bin/ldconfig-real"; cp "$ldt/bin/ldconfig-empty" "$
 rm -rf "$ldt"
 echo "ok: build.rust.sh puts the image libstdc++ directory before the sysroot in LD_LIBRARY_PATH and keeps both"
 
+# --- 9. devtools-frontend esbuild + the stage-6 missing-input scan ---------------------------------
+# Ungoogled-6 #104 (the first run ever to reach ninja, right after gn gen went green in #174):
+#   ninja: error: '../../third_party/devtools-frontend/src/third_party/esbuild/esbuild', needed by
+#     'gen/third_party/devtools-frontend/src/front_end/third_party/lighthouse/report/report.js',
+#     missing and no known rule to make it
+# esbuild is pinned in the devtools-frontend checkout's own DEPS, not Chromium's, so section 7's DEPS
+# cross-check cannot cover it - fetch that file at the revision Chromium pins and run the real
+# extraction block against it.
+grep -qF 'infra/3pp/tools/esbuild' "$REPO/build.2.sh" \
+  || fail "build.2.sh must install devtools-frontend's esbuild, or stage 6 stops on the lighthouse report"
+grep -qF -- '-root "$PWD/third_party/devtools-frontend/src/third_party/esbuild"' "$REPO/build.2.sh" \
+  || fail "esbuild must be ensured into third_party/devtools-frontend/src/third_party/esbuild (the path the ninja edge names)"
+grep -qE 'x86_64\)[[:space:]]+cipd_arch=amd64' "$REPO/build.2.sh" \
+  || fail "the \${{platform}} substitution needs a uname -m -> cipd arch mapping"
+esb_block=$(sed -n '/^esbuild_spec=\$(python3/,/^esbuild_ver=/p' "$REPO/build.2.sh")
+[ -n "$esb_block" ] || fail "could not extract the esbuild pin block from build.2.sh"
+d9=$(mktemp -d); mkdir -p "$d9/build/src/third_party/devtools-frontend/src"
+curl -fsS --retry 3 --retry-delay 2 "$GN_URL_BASE/$CHROMIUM_VERSION/DEPS?format=TEXT" | base64 -d \
+  > "$d9/chromium_DEPS" || fail "could not fetch Chromium DEPS at $CHROMIUM_VERSION"
+dtfe_rev=$(sed -n "s/.*'devtools_frontend_revision': '\([0-9a-f]*\)'.*/\1/p" "$d9/chromium_DEPS")
+[ -n "$dtfe_rev" ] || fail "no devtools_frontend_revision in Chromium DEPS at $CHROMIUM_VERSION"
+curl -fsS --retry 3 --retry-delay 2 \
+  "https://chromium.googlesource.com/devtools/devtools-frontend/+/$dtfe_rev/DEPS?format=TEXT" | base64 -d \
+  > "$d9/build/src/third_party/devtools-frontend/src/DEPS" \
+  || fail "could not fetch devtools-frontend DEPS at $dtfe_rev"
+out=$( cd "$d9/build/src" && cipd_arch=amd64 && dtfe_deps="third_party/devtools-frontend/src/DEPS" \
+       && eval "$esb_block" && printf '%s|%s\n' "$esbuild_pkg" "$esbuild_ver" ) \
+  || fail "the esbuild pin block failed against the real devtools-frontend DEPS ($dtfe_rev): $out"
+[ "${out%%|*}" = "infra/3pp/tools/esbuild/linux-amd64" ] \
+  || fail "esbuild package resolved to '${out%%|*}', expected infra/3pp/tools/esbuild/linux-amd64"
+case "${out##*|}" in version:*) ;; *) fail "esbuild version '${out##*|}' is not a cipd version pin" ;; esac
+echo "ok: build.2.sh resolves esbuild ${out##*|} from devtools-frontend $dtfe_rev"
+# and ninja must be asked for the WHOLE missing-input list before the real build, so a new one is not
+# another chain (see #103 gperf, #104 esbuild).
+scan_line=$(grep -n -- '-C out/Default -n -k 0 chrome chromedriver chrome_sandbox' "$REPO/build.6.sh" | head -1 | cut -d: -f1)
+real_line=$(grep -n '^ninja -C out/Default chrome chromedriver chrome_sandbox$' "$REPO/build.6.sh" | head -1 | cut -d: -f1)
+[ -n "$scan_line" ] && [ -n "$real_line" ] && [ "$scan_line" -lt "$real_line" ] \
+  || fail "build.6.sh must run 'ninja -n -k 0' (all missing inputs at once) before the real ninja"
+grep -qF '2>&1 >/dev/null' "$REPO/build.6.sh" \
+  || fail "the dry-run scan must drop ninja's ~1.5M command lines on stdout and keep stderr"
+rm -rf "$d9"
+echo "ok: build.6.sh lists every missing build input before building"
+
 echo PASS
