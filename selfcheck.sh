@@ -598,13 +598,23 @@ PY
 echo "ok: every active cipd/gcs dependency of DEPS' recursedeps is installed or explicitly skipped"
 
 # --- 12. every cipd/gcs entry of the ROOT DEPS has a verdict ---------------------------------------
-# Section 11 covers the nested DEPS files. This covers the root one, which is where the -lite tarball's
-# missing binaries come from: ninja reported gperf (#103), esbuild (#104, from devtools' own DEPS),
-# llvm-libclang (#105) and clang-format (#106) one chain at a time, and then Ungoogled-6 #109 died on
-# buildtools/linux64/gn - which no dry run can list, because v8's metagen resolves that path itself
-# (v8/tools/metagen/compile_flags.py, _find_gn) instead of declaring it. So each entry that is active for
-# a linux x64 non-git chrome build gets a verdict below, and the list is generated from DEPS: an entry
-# added or dropped by a bump fails here rather than showing up 18 000 targets into a build.
+# Section 11 covers the nested DEPS files. This covers the root one, and with it the real reason the tree
+# has no build tools: build.2.sh runs `./utils/prune_binaries.py build/src pruning.list`, whose
+# prune_dirs() deletes the contents of 163 hardcoded CONTINGENT_PATHS - buildtools/linux64/ (gn),
+# third_party/gperf/cipd/, third_party/ninja/, third_party/typescript/linux-amd64/, third_party/siso/,
+# buildtools/linux64-format/, third_party/llvm-libclang/, third_party/dawn/tools/golang/,
+# third_party/devtools-frontend/src/third_party/esbuild/, ... - keeping only .gn/.gni/.grd/.grdp/
+# .isolate/.pydeps. The -lite archive ships most of those binaries (gn at 9 173 008 B, gperf at
+# 493 032 B, esbuild at 15 936 062 B), prune removes them; a few (llvm-libclang, dawn's go, cpython3,
+# node/linux, llvm-build, rust-toolchain) are not in the archive at all and can only come from CIPD/GCS
+# or from the llvm and rust jobs.
+#
+# ninja reported the missing ones that are declared inputs - gperf (#103), esbuild (#104, from devtools'
+# own DEPS), llvm-libclang (#105), clang-format (#106) - one chain at a time, and then Ungoogled-6 #109
+# died on buildtools/linux64/gn, which no dry run can list because v8's metagen resolves that path itself
+# (v8/tools/metagen/compile_flags.py, _find_gn) instead of declaring it. So each entry active for a linux
+# x64 non-git chrome build gets a verdict below, and the list is generated from DEPS: an entry added or
+# dropped by a bump fails here rather than showing up 18 000 targets into a build.
 #
 # A verdict is either "install:<marker>" - build.2.sh must contain that marker - or a reason it is not
 # needed. The stage-6 "ninja -n -k 0" scan of PR #18 backs the test-data verdicts: what no ninja edge
@@ -612,10 +622,15 @@ echo "ok: every active cipd/gcs dependency of DEPS' recursedeps is installed or 
 d12=$(mktemp -d)
 curl -fsS --retry 3 --retry-delay 2 "$GN_URL_BASE/$CHROMIUM_VERSION/DEPS?format=TEXT" | base64 -d > "$d12/DEPS" \
   || fail "could not fetch DEPS at $CHROMIUM_VERSION for the section 12 verdict check"
-python3 - "$d12/DEPS" "$REPO/build.2.sh" "$REPO/build.6.sh" <<'PY'
-import re, sys
+# The same file the Jenkins job runs, from the same checkout its Git SCM uses. Missing (no gitea from
+# here) only costs the prune-coverage assertions below, so it is a note rather than a failure.
+UC_RAW_URL=${UC_RAW_URL:-http://strange.kudikala.lan:4000/opencode/ungoogled-chromium/raw/master}
+curl -fsSL --retry 3 --retry-delay 2 "$UC_RAW_URL/utils/prune_binaries.py" -o "$d12/prune_binaries.py" \
+  || { rm -f "$d12/prune_binaries.py"; echo "note: could not read $UC_RAW_URL/utils/prune_binaries.py - skipping the prune-coverage assertions"; }
+python3 - "$d12/DEPS" "$REPO/build.2.sh" "$REPO/build.6.sh" "$d12/prune_binaries.py" <<'PY'
+import os, re, sys
 
-deps_path, build2, build6 = sys.argv[1], sys.argv[2], sys.argv[3]
+deps_path, build2, build6, prune_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 INSTALL = 'install:'
 VERDICTS = {
     # install:<marker that has to appear in build.2.sh>
@@ -645,8 +660,9 @@ VERDICTS = {
     'third_party/ktfmt/cipd': 'kotlin formatting, presubmit only',
     'third_party/llvm-build/Release+Asserts': 'stage 3 unpacks llvm.tar.tz from Ungoogled-llvm',
     'third_party/node/linux': 'stage 4 runs third_party/node/update_node_binaries',
-    'third_party/node/node_modules': 'the -lite tarball has it (the stage-2 inventory of #145 lists its '
-                                     'packages); nothing fetches it here',
+    'third_party/node/node_modules': 'the -lite archive ships it (6549 members) and prune_binaries.py '
+                                     'leaves it alone - the only active entry that is both; verified in '
+                                     '#145 and in the archive index',
     'third_party/opus/tests/resources': 'opus test vectors',
     'third_party/rust-toolchain': 'stage 3 unpacks rust.tar.tz from Ungoogled-rust (with crubit in it)',
     'third_party/screen-ai/linux': 'screen_ai models; the feature is not built in this configuration',
@@ -710,11 +726,50 @@ for entry, verdict in sorted(VERDICTS.items()):
 if 'buildtools/linux64' in found and 'buildtools/linux64/gn' not in open(build6, encoding='utf-8').read():
     problems.append('buildtools/linux64: build.6.sh no longer requires buildtools/linux64/gn, so actions '
                     'would silently fall back to whatever gn the agent has (#109)')
+# What deleted the directory in the first place. Every CONTINGENT_PATHS entry ends in '/' and
+# prune_dirs() empties the contents of that one directory, so the rule has to be matched as written:
+# rstrip('/') would let 'buildtools/linux64/' match 'buildtools/linux64-format' as well, and those are
+# two different packages (gn and clang-format) with two different sources.
+contingent = ()
+if os.path.isfile(prune_path):
+    with open(prune_path, encoding='utf-8', errors='replace') as handle:
+        block = re.search(r'CONTINGENT_PATHS = \((.*?)\n\)', handle.read(), re.S)
+    contingent = tuple(re.findall(r"'([^']+)'", block.group(1))) if block else ()
+
+
+def pruned_by(rel):
+    for rule in contingent:
+        if rel == rule.rstrip('/') or rel.startswith(rule):
+            return rule.rstrip('/')
+    for rule in contingent:
+        if rule.rstrip('/').startswith(rel + '/'):     # prune empties only a subdirectory of rel
+            return rule.rstrip('/')
+    return None
+
+
+if contingent:
+    for entry in sorted(set(found) & set(VERDICTS)):
+        if VERDICTS[entry].startswith(INSTALL) and not pruned_by(entry):
+            problems.append(
+                '%s: build.2.sh restores it, but prune_binaries.py CONTINGENT_PATHS does not empty that '
+                'path, so nothing removed it - either the archive never shipped it (then record where it '
+                'comes from) or the prune rule moved and the restore is now pointless' % entry)
+    emptied = [e for e in sorted(found) if pruned_by(e)]
+    # A rule means "prune empties this directory if the archive shipped it". At 159.0.8154.58 the -lite
+    # archive ships 10 of the 35 active entries (buildtools/linux64, buildtools/linux64-format,
+    # components/variations/test_data/cipd, third_party/chromium-bidi/node_modules, third_party/gperf/cipd,
+    # third_party/ninja, third_party/node/node_modules, third_party/screen-ai/linux,
+    # third_party/subresource-filter-ruleset/data, tools/perf/page_sets/maps_perf_test/dataset - counted
+    # against the archive index, table in workspace/research/ungoogled-jenkins-pipeline-failure.md), so 5
+    # of the 7 restores below replace a file prune deleted and 2 (llvm-libclang, siso) replace one the
+    # archive never had. That split is not checkable here (it needs the 936 MB archive), hence the note.
+    print('  prune_binaries.py CONTINGENT_PATHS covers %d of %d active entries'
+          % (len(emptied), len(found)))
 installed = [e for e in sorted(set(found) & set(VERDICTS)) if VERDICTS[e].startswith(INSTALL)]
 print('root DEPS entries active for this build: %d (%d installed, %d with a reason)'
       % (len(found), len(installed), len(found) - len(installed)))
 for entry in installed:
-    print('  install %s' % entry)
+    print('  install %-40s %s' % (entry, pruned_by(entry) or 'not pruned'))
 if problems:
     for p in problems:
         print('  PROBLEM %s' % p)
