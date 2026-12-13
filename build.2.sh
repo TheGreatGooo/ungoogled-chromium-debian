@@ -226,6 +226,113 @@ printf '%s %s\n' "$esbuild_pkg" "$esbuild_ver" > "$WORKSPACE/cipd-esbuild.ensure
 third_party/devtools-frontend/src/third_party/esbuild/esbuild --version
 
 
+# --- the other kind of missing input: a GCS-only dependency (libclang) -----------------------------
+# The stage-6 dry run (PR #18) listed exactly one missing input once esbuild was there, and it is not a
+# host binary that CIPD can hand us:
+#   ninja: error: '../../third_party/llvm-libclang/bindings/python/clang/cindex.py', needed by
+#     'gen/v8/metagen/instance-types.h', missing and no known rule to make it   (Ungoogled-6 #105)
+# v8's metagen action imports the clang python bindings, and //third_party/llvm-libclang is a
+# "dep_type: gcs" DEPS entry, so there is no CIPD package for it - gclient fetched a tarball out of a
+# bucket.  Same "condition: non_git_source" reason as everything above, so the -lite tarball has none
+# of it:
+#   'src/third_party/llvm-libclang': { 'dep_type': 'gcs', 'bucket': 'chromium-browser-clang',
+#     'objects': [{'object_name': 'Linux_x64/rust-libclang-...-llvmorg-24-...tar.xz',
+#                  'sha256sum': 'a111564c...', 'condition': 'host_os == "linux" and non_git_source'}]}
+# Everything is read out of DEPS rather than written here: the object name is derived from the rust and
+# llvm pins, so a toolchain roll changes it without an edit, and an entry that disappears fails here in
+# seconds rather than in stage 6 two hours from now.
+# Note which host this needs: storage.googleapis.com, which is NOT the host that killed
+# Ungoogled-rust #43 (commondatastorage.googleapis.com, see build.rust.sh) - and libclang.so.  It was
+# still reachable from this hub minutes after #105 failed: "GET
+# https://storage.googleapis.com/chromium-browser-clang/Linux_x64/rust-libclang-96a18bf5...tar.xz"
+# returned 200 / 23 178 056 bytes with sha256 a111564c0a12e67af48bfb093377671cc453a8d6a4308fc4822a37b44556c51a,
+# matching DEPS, and unpacked to exactly {bindings/python/clang/{cindex.py,__init__.py},
+# include/clang-c, lib/libclang.so} - 16 members, 110 MB.  The CIPD fallback below covers the case
+# where the node's resolver disagrees with that.
+if [ -f third_party/llvm-libclang/bindings/python/clang/cindex.py ]; then
+  echo "third_party/llvm-libclang already in the tree - nothing to fetch"
+else
+  clang_spec=$(python3 - DEPS 'host_os == "linux"' <<'PY'
+import re, sys
+src = open(sys.argv[1], encoding='utf-8').read()
+key = "'src/third_party/llvm-libclang':"
+if key not in src:
+    sys.exit("ERROR: no src/third_party/llvm-libclang entry in DEPS - the v8 metagen edge needs that "
+             "tree, re-read how it is fetched now")
+# Slice rather than bracket-match: gcs entries hold "objects": [ { ... }, ... ] and the LAST object's
+# closing brace is the first "\n      }" a naive entry regex looks for, which silently truncates that
+# object's fields (seen here: the linux entry parsed as having no sha256sum). "\n  }," is unambiguous
+# because nested braces here are indented 4 and 6.
+tail = src.index("\n  },", src.index(key) + len(key))
+entry = src[src.index(key):tail]
+bucket = re.search(r"'bucket':\s*'([^']+)'", entry)
+if not bucket:
+    sys.exit("ERROR: the llvm-libclang DEPS entry has no bucket")
+for obj in re.finditer(r"\n      \{(.*?)\n      \}", entry, re.S):
+    body = obj.group(1)
+    name = re.search(r"'object_name':\s*'([^']+)'", body)
+    sha = re.search(r"'sha256sum':\s*'([0-9a-f]{64})'", body)
+    cond = re.search(r"'condition':\s*'([^']*)'", body)
+    if not (name and sha):
+        continue
+    cond = cond.group(1) if cond else ''
+    if sys.argv[2] in cond:      # 'host_os == "linux" and non_git_source'
+        print('%s|%s|%s' % (bucket.group(1), name.group(1), sha.group(1)))
+        break
+else:
+    sys.exit("ERROR: no llvm-libclang object whose condition contains %r in DEPS" % sys.argv[2])
+PY
+) || { echo "ERROR: could not read the llvm-libclang GCS entry out of DEPS"; exit 1; }
+  lc_bucket=${clang_spec%%|*}; lc_rest=${clang_spec#*|}; lc_obj=${lc_rest%%|*}; lc_sha=${lc_rest##*|}
+  echo "llvm-libclang: gs://$lc_bucket/$lc_obj"
+  lc_tgz="$WORKSPACE/llvm-libclang.tar.xz"
+  if [ ! -s "$lc_tgz" ]; then
+    # --retry because this is the only stage-6 blocker and a 23 MB transfer failing once costs an
+    # entire chain; -z so a 404 page is not unpacked as a tree.
+    curl -fsSL --retry 5 --retry-delay 10 --connect-timeout 30 \
+      -o "$lc_tgz" "https://storage.googleapis.com/$lc_bucket/$lc_obj" \
+      || lc_tgz=""
+  fi
+  if [ -n "$lc_tgz" ] && [ -s "$lc_tgz" ]; then
+    got=$(sha256sum "$lc_tgz" | cut -d' ' -f1)
+    [ "$got" = "$lc_sha" ] || { echo "ERROR: $lc_tgz sha256 $got != DEPS $lc_sha"; exit 1; }
+    mkdir -p third_party/llvm-libclang
+    tar -xJf "$lc_tgz" -C third_party/llvm-libclang
+  else
+    # No egress to storage.googleapis.com: try the CIPD mirror of libclang, same mechanism as the host
+    # tools above.  Its version is NOT what DEPS pins, so this is a warning rather than a silent win:
+    # a libclang that does not match third_party/llvm-build shows up as metagen errors.  No DEPS entry
+    # for this package exists at 159.0.8154.58, so the name itself is a guess - hence the describe
+    # first, which prints what is available if the guess is wrong.
+    printf 'infra/3pp/tools/libclang/linux-%s latest\n' "$cipd_arch" > "$WORKSPACE/cipd-libclang.ensure"
+    "$CIPD_ONLY/cipd" describe "infra/3pp/tools/libclang/linux-$cipd_arch" 2>&1 | head -12 || true
+    "$CIPD_ONLY/cipd" ensure -root "$PWD/third_party/llvm-libclang" \
+      -ensure-file "$WORKSPACE/cipd-libclang.ensure" \
+      || echo "WARNING: the CIPD libclang fallback failed too - the GCS bucket is the only source DEPS knows"
+  fi
+  [ -f third_party/llvm-libclang/bindings/python/clang/cindex.py ] \
+    || { echo "ERROR: no third_party/llvm-libclang/bindings/python/clang/cindex.py - the ninja edge for";
+         echo "       gen/v8/metagen/instance-types.h has no rule to make it without it, which is exactly";
+         echo "       Ungoogled-6 #105.  gs://$lc_bucket/$lc_obj (sha256 $lc_sha) is what DEPS fetches.";
+         exit 1; }
+  echo "llvm-libclang ok: $(du -sh third_party/llvm-libclang | cut -f1) $(ls third_party/llvm-libclang | tr '\n' ' ')"
+fi
+
+
+# --- network reachability (informational, but decisive for the fixes above) ------------------------
+# Every fix in this pipeline has been a host that does not resolve, and each one cost a full chain to
+# discover - #43 died on commondatastorage.googleapis.com, and the two options for libclang were
+# "download from a GCS bucket" or "use CIPD".  Ten seconds here says which class applies, in the run
+# where it matters, instead of inferring it from the next failure.
+echo "=== egress check ==="
+for h in github.com raw.githubusercontent.com crates.io chrome-infra-packages.appspot.com \
+         storage.googleapis.com commondatastorage.googleapis.com chromium.googlesource.com; do
+  ip=$(getent hosts "$h" | awk '{print $1; exit}')
+  printf '  %-40s dns=%-16s http=%s\n' "$h" "${ip:-NONE}" \
+    "$(curl -s -o /dev/null -m 8 -w '%{http_code}' "https://$h/" 2>/dev/null || echo FAIL)"
+done
+
+
 # --- diagnostics only, nothing here fails the build ---------------------------------------------
 # Prints what the image has, so the answer to "symlink a system tool or fetch the CIPD package?" and
 # stage 6's first error arrive in the same cycle.
