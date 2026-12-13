@@ -169,7 +169,7 @@ echo "ok: $pins CIPD host-tool pins match DEPS at $CHROMIUM_VERSION"
 grep -qF 'tools/rust/build_crubit.py --out-dir' "$REPO/build.rust.sh" \
   || fail "build.rust.sh must run build_crubit.py, or stage 5 keeps failing at crubit/BUILD.gn"
 grep -qE '^env -u LD_LIBRARY_PATH tools/rust/build_crubit\.py' "$REPO/build.rust.sh" \
-  || fail "build_crubit.py must not inherit the bullseye-sysroot LD_LIBRARY_PATH (Ungoogled-rust #44: cmake 'version GLIBCXX_3.4.32 not found')"
+  && fail "build_crubit.py must not *drop* LD_LIBRARY_PATH either: the installed cargo needs the sysroot's libssl.so.1.1 (Ungoogled-rust #45)"
 block=$(sed -n '/^sed -i \\/,/^PY$/p' "$REPO/build.rust.sh")
 [ -n "$block" ] || fail "could not extract the crubit URL block from build.rust.sh"
 d=$(mktemp -d)
@@ -229,5 +229,34 @@ rm -rf "$cm2/third_party"
   && fail "the cmake stub block must fail when build.py's zip_name line changes shape"
 rm -rf "$cm2"
 echo "ok: build.rust.sh gives AddCMakeToPath() the image cmake at third_party/llvm-build-tools/$cm_name"
+
+# LD_LIBRARY_PATH ordering: Ungoogled-rust #44 (cmake needs the image libstdc++, GLIBCXX_3.4.32) and
+# #45 (the installed cargo needs the sysroot's libssl.so.1.1) are the two halves, so the image's
+# directory has to come first and the sysroot's has to stay behind it. Tested against a stub ldconfig,
+# because the check host is not the build node and the block's contract is the ordering itself.
+ld_block=$(sed -n '/^native_stdcpp=/,/^echo "LD_LIBRARY_PATH=/p' "$REPO/build.rust.sh")
+[ -n "$ld_block" ] || fail "could not extract the LD_LIBRARY_PATH ordering block from build.rust.sh"
+ldt=$(mktemp -d); mkdir -p "$ldt/bin" "$ldt/fake_sysroot/usr/lib/x86_64-linux-gnu" "$ldt/native"
+: > "$ldt/native/libstdc++.so.6"
+printf '#!/bin/sh\nprintf "\\tlibstdc++.so.6 (libc6,x86-64) => %s/libstdc++.so.6\\n"\n' "$ldt/native" > "$ldt/bin/ldconfig"
+printf '#!/bin/sh\ntrue\n' > "$ldt/bin/ldconfig-empty"; chmod +x "$ldt/bin/ldconfig" "$ldt/bin/ldconfig-empty"
+out=$( PATH="$ldt/bin:/usr/bin:/bin" \
+       LD_LIBRARY_PATH="$ldt/fake_sysroot/usr/lib/x86_64-linux-gnu" \
+       bash -c "$ld_block; echo \"result=\$LD_LIBRARY_PATH\"" 2>&1 ) \
+  || fail "LD_LIBRARY_PATH ordering block failed: $out"
+first=$(printf '%s\n' "$out" | sed -n 's/.*result=\([^:]*\).*/\1/p')
+[ "$first" = "$ldt/native" ] \
+  || fail "LD_LIBRARY_PATH must start with the directory ldconfig resolves libstdc++.so.6 to, got: $out"
+case ":$out:" in
+  *"$ldt/fake_sysroot/usr/lib/x86_64-linux-gnu"*) ;;
+  *) fail "the sysroot entry must stay in LD_LIBRARY_PATH or cargo loses libssl.so.1.1: $out" ;;
+esac
+# and a node whose ldconfig knows nothing has to fail instead of silently handing cmake the old library
+mv "$ldt/bin/ldconfig" "$ldt/bin/ldconfig-real"; cp "$ldt/bin/ldconfig-empty" "$ldt/bin/ldconfig"
+( cd / && PATH="$ldt/bin:/usr/bin:/bin" LD_LIBRARY_PATH="$ldt/fake_sysroot/usr/lib/x86_64-linux-gnu" \
+    bash -c "$ld_block" >/dev/null 2>&1 ) \
+  && fail "the LD_LIBRARY_PATH block must fail when ldconfig does not resolve libstdc++.so.6"
+rm -rf "$ldt"
+echo "ok: build.rust.sh puts the image libstdc++ directory before the sysroot in LD_LIBRARY_PATH and keeps both"
 
 echo PASS

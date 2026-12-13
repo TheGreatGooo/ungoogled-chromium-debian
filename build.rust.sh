@@ -69,15 +69,36 @@ done
 #   ... GLIBCXX_3.4.30, CXXABI_1.3.15, GLIBCXX_3.4.29, CXXABI_1.3.13 ...
 #   Running cmake -GNinja -DCMAKE_C_COMPILER=.../llvm-host-install/bin/clang ...
 #   Failed.                                          (Ungoogled-rust #44, abseil's configure step)
-# Dropping it just for this script is enough: everything hermetic that runs inside it was built
-# against the bullseye sysroot and therefore accepts trixie's newer libstdc++, while cmake needs the
-# opposite. Crubit's own links are static (CXXSTDLIB='' plus GetCxxRuntimeRustFlags) and the smoke
-# test binaries find librustc_driver through the -Clink-args=-Wl,-rpath,$ORIGIN/../lib that
-# GetRustcDriverRpathFlags adds.
-env -u LD_LIBRARY_PATH cmake --version | head -1
+# Unsetting it is not enough, though: the hermetic cargo needs the *same* directory, because Chromium
+# builds Rust against the bullseye sysroot's OpenSSL 1.1 and the installed cargo has it as a
+# DT_NEEDED.  With PR #15's "env -u" abseil configured and installed fine and then cargo died:
+#   third_party/rust-toolchain/bin/cargo: error while loading shared libraries: libssl.so.1.1:
+#     cannot open shared object file: No such file or directory
+#   Running .../third_party/rust-toolchain/bin/cargo build --release --verbose --locked
+#     -p cc_bindings_from_rs --bin cc_bindings_from_rs -p rs_bindings_from_cc ...
+#   Failed.                                          (Ungoogled-rust #45)
+# The loader resolves each DT_NEEDED separately and walks LD_LIBRARY_PATH in order, so the fix is
+# ordering rather than removal: put the directory the *native* loader would pick for libstdc++.so.6 in
+# front of the sysroot.  cmake then takes libstdc++ from trixie (it needs GLIBCXX_3.4.32) while
+# cargo's libssl.so.1.1, which trixie does not have at all, falls through to the sysroot entry that
+# build_bindgen.py above relies on.  Direction matters: the hermetic binaries were built against
+# bullseye, and libstdc++.so.6/glibc both guarantee backward compatibility, so trixie satisfies them
+# - build_rust.py itself runs cargo and rustc with no LD_LIBRARY_PATH at all, which is the proof.
+# The directory comes from ldconfig rather than a hardcoded /usr/lib/x86_64-linux-gnu, and it is the
+# exact library whose version cmake cannot find, so the ordering is right on any multiarch layout.
+native_stdcpp=$(ldconfig -p 2>/dev/null | awk '/libstdc\+\+\.so\.6 \(/{print $NF; exit}')
+{ [ -n "$native_stdcpp" ] && [ -f "$native_stdcpp" ]; } || {
+  echo "ERROR: ldconfig does not resolve libstdc++.so.6 - cannot order LD_LIBRARY_PATH so that cmake"
+  echo "       gets the image libstdc++ (GLIBCXX_3.4.32) and cargo still reaches the sysroot's"
+  echo "       libssl.so.1.1 (Ungoogled-rust #44 and #45 are the two failures this ordering avoids)."
+  exit 1
+}
+export LD_LIBRARY_PATH="$(dirname "$native_stdcpp")${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+echo "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
+cmake --version | head -1
 # --out-dir: the default is tempfile.TemporaryDirectory(), i.e. abseil's CMake tree on the
 # container's /tmp; on /build it also lets build_crubit_stamp skip an up to date abseil.
-env -u LD_LIBRARY_PATH tools/rust/build_crubit.py --out-dir third_party/rust-toolchain-intermediate/crubit-build
+tools/rust/build_crubit.py --out-dir third_party/rust-toolchain-intermediate/crubit-build
 
 cp third_party/rust-toolchain/VERSION third_party/rust-toolchain/INSTALLED_VERSION
 # build/src/third_party/rust-toolchain
