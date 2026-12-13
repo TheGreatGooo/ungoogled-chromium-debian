@@ -109,6 +109,12 @@ for p in rust_build build_bindgen clang_build; do
   grep -E '^\+.*(qjz9zk|googlesource|commondatastorage)' "$REPO/patches/$p.patch" >/dev/null \
     && fail "$p.patch adds a Google host on a + line"
 done
+# Ungoogled-rust re-applies rust_build.patch to the tree from this tarball, so stage 2 has to leave
+# that file pristine plus a .orig for the job's `cp` (see Ungoogled-rust #39).
+grep -q 'patch -u -b "$1"' "$REPO/build.2.sh" \
+  || fail "build.2.sh must patch with -b so the tree has <file>.orig"
+grep -q '^cp tools/rust/build_rust.py.orig tools/rust/build_rust.py$' "$REPO/build.2.sh" \
+  || fail "build.2.sh must restore pristine build_rust.py for the Ungoogled-rust job"
 
 # Do the hunks still apply to what the pipeline builds? Reproduce stage 2's input: the upstream file
 # with googlesource.com substituted the way ungoogled-chromium's domain_regex.list does

@@ -129,9 +129,17 @@ for pair in "tools/rust/build_rust.py rust_build" \
             "tools/rust/build_bindgen.py build_bindgen" \
             "tools/clang/scripts/build.py clang_build"; do
   set -- $pair
-  patch -u "$1" -i "$TOOLCHAIN_PATCHES/$2.patch" \
+  # -b keeps tools/.../<file>.py.orig (the pristine file) next to the patched one. Ungoogled-rust
+  # needs that: the job copies build_rust.py.orig out of this tree and re-applies rust_build.patch
+  # itself, and it died on "cp: cannot stat 'tools/rust/build_rust.py.orig'".
+  patch -u -b "$1" -i "$TOOLCHAIN_PATCHES/$2.patch" \
     || { echo "ERROR: $2.patch does not apply to $1 - upstream changed it, regenerate the patch"; exit 1; }
 done
 # patch tolerates fuzz, and a fuzzed hunk can land in the wrong place, so check the result parses.
 python3 -m py_compile tools/rust/build_rust.py tools/rust/build_bindgen.py tools/clang/scripts/build.py \
-  || { echo "ERROR: toolchain patches produced invalid python"; exit 1; } 
+  || { echo "ERROR: toolchain patches produced invalid python"; exit 1; }
+# Hand build_rust.py over pristine: Ungoogled-rust applies rust_build.patch with its own patch call and
+# skips every hunk on "Reversed (or previously applied) patch detected!" (Ungoogled-rust #39). The .orig
+# left above is what that job's `cp` wants. build.py and build_bindgen.py stay patched - nothing else
+# patches those, and Ungoogled-llvm runs build.py straight out of this tarball.
+cp tools/rust/build_rust.py.orig tools/rust/build_rust.py
