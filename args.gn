@@ -1,3 +1,12 @@
+# Port-specific GN args.  build.5.sh writes out/Default/args.gn as `cat flags.gn <this file>`, where
+# flags.gn is ungoogled-chromium's own list - the whole of it in the debian port
+# (ungoogled-chromium-debian debian/rules:49 reads the file into GN_FLAGS, :142 passes it to
+# gn gen --fail-on-unused-args).  The ungoogling args therefore come from upstream and are not repeated
+# here: safe_browsing_mode=0, google_api_key="", google_default_client_id/secret="",
+# use_official_google_api_keys=false, enable_mdns=false, enable_service_discovery=false,
+# enable_reporting=false, enable_remoting=false, chrome_pgo_phase=0, clang_use_chrome_plugins=false.
+# This file is concatenated LAST, so anything set here wins over flags.gn: keep it to port settings and
+# let selfcheck.sh section 13 fail the pair if the same arg ever gets two different values.
 is_official_build=true
 symbol_level=0
 disable_fieldtrial_testing_config=true
@@ -25,9 +34,9 @@ use_system_libffi=false
 custom_toolchain="//build/toolchain/linux/unbundle:default"
 host_toolchain="//build/toolchain/linux/unbundle:default"
 treat_warnings_as_errors=false
-fatal_linker_warnings=false
-disable_fieldtrial_testing_config=true
-blink_enable_generated_code_formatting=false
+# fatal_linker_warnings, disable_fieldtrial_testing_config and blink_enable_generated_code_formatting
+# are already set above (and the last two are also in flags.gn with the same value) - a second copy
+# here would be a fourth place for the same setting to drift.
 link_pulseaudio=true
 use_custom_libcxx=true
 enable_widevine=true

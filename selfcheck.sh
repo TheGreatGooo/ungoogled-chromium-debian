@@ -794,4 +794,75 @@ PY
 rm -rf "$d12"
 echo "ok: every active cipd/gcs entry of the root DEPS is installed or accounted for"
 
+# --- 13. the four ungoogling levers are still wired, and nothing overrides flags.gn -----------------
+# What ungoogled-chromium is (its README: "A lightweight approach to removing Google web service
+# dependency") is four files in that repo, each consumed by this pipeline: pruning.list with
+# utils/prune_binaries.py, patches/, domain_regex.list + domain_substitution.list with
+# utils/domain_substitution.py, and flags.gn.  flags.gn is the one that can be lost silently.  The
+# debian port's ENTIRE gn arg set is that file (debian/rules:49 reads it into GN_FLAGS, :142 passes it
+# to `gn gen --fail-on-unused-args`); our args.gn carries none of its args and build.5.sh joins the two
+# with `cat flags.gn args.gn`.  Delete that cat, or set one of those args in args.gn, and everything
+# still builds - with safe_browsing_mode back to 1 (components/safe_browsing/buildflags.gni:27 for
+# desktop linux), enable_mdns and enable_reporting back on (net/features.gni:32,36), and
+# chrome_pgo_phase back to 2 for an official linux build (build/config/compiler/pgo/pgo.gni:31), which
+# means compiling against the 330 363 416 B Google profile blob the archive carries at
+# chrome/build/pgo_profiles/chrome-linux-8154-….profdata and pruning.list never names.
+# Evidence for the current state: Ungoogled-5 #181 lines 25-40 print all of them, see
+# workspace/research/ungoogled-conformance-audit.md in the hub repo.
+for check in "build.2.sh:./utils/patches.py apply build/src patches" \
+             "build.2.sh:domain_substitution.py apply" \
+             "build.2.sh:prune_binaries.py" \
+             'build.5.sh:cat "flags.gn"'; do
+  file=${check%%:*}; needle=${check#*:}
+  grep -qF -- "$needle" "$REPO/$file" \
+    || fail "$file no longer contains '$needle' - one of the four ungoogling levers is unwired"
+done
+d13=$(mktemp -d)
+if curl -fsSL --retry 3 --retry-delay 2 "$UC_RAW_URL/flags.gn" -o "$d13/flags.gn"; then
+  python3 - "$d13/flags.gn" "$REPO/args.gn" <<'PY'
+import re
+import sys
+
+
+def parse(path):
+    out = {}
+    for line in open(path, encoding='utf-8', errors='replace'):
+        line = line.split('#')[0]
+        match = re.match(r'\s*([A-Za-z_][A-Za-z_0-9.]*)\s*=\s*(.+?)\s*$', line)
+        if match:
+            out[match.group(1)] = match.group(2)
+    return out
+
+
+flags, ours = parse(sys.argv[1]), parse(sys.argv[2])
+# An arg missing HERE is invisible: gn gen succeeds and the feature ships again.
+CRITICAL = ['chrome_pgo_phase', 'clang_use_chrome_plugins', 'disable_fieldtrial_testing_config',
+            'enable_hangout_services_extension', 'enable_mdns', 'enable_remoting', 'enable_reporting',
+            'enable_service_discovery', 'google_api_key', 'google_default_client_id',
+            'google_default_client_secret', 'safe_browsing_mode', 'use_official_google_api_keys']
+gone = [key for key in CRITICAL if key not in flags]
+if gone:
+    sys.exit('ERROR: upstream flags.gn no longer sets %s.  Nothing downstream notices; either the port '
+             'still wants them (then set them in args.gn and say why) or the intent changed upstream.'
+             % ', '.join(gone))
+conflict = [(key, ours[key], flags[key]) for key in sorted(set(ours) & set(flags))
+            if ours[key] != flags[key]]
+if conflict:
+    sys.exit('ERROR: args.gn wins over flags.gn for %s - build.5.sh cats args.gn LAST, so this is how '
+             'an ungoogling arg gets quietly turned back on'
+             % ', '.join('%s (ours %s, flags.gn %s)' % row for row in conflict))
+both = sorted(set(ours) & set(flags))
+print('flags.gn %d args, args.gn %d, %d set by both with the same value'
+      % (len(flags), len(ours), len(both)))
+for key in both:
+    print('  both %-38s %s' % (key, flags[key]))
+PY
+  [ $? -eq 0 ] || fail "the flags.gn / args.gn pair above"
+  rm -rf "$d13"
+  echo "ok: flags.gn still carries the ungoogling args and args.gn overrides none of them"
+else
+  rm -rf "$d13"
+  echo "note: could not read $UC_RAW_URL/flags.gn - skipped the flags.gn / args.gn comparison"
+fi
+
 echo PASS

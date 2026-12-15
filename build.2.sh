@@ -578,6 +578,15 @@ df -h /build 2>/dev/null | tail -1
 for tool in gperf ninja java node npx tsc cmake python3 unzip xz patch pigz git clang clang++ lld mold; do
   printf '%-8s %s\n' "$tool" "$(command -v "$tool" 2>/dev/null || echo MISSING)"
 done
+# The version too, not just the path. Six of the tools this build installs come from CIPD/GCS, and the
+# alternative the reference port uses (ungoogled-chromium-archlinux PKGBUILD:295-306) is to symlink the
+# distro binary into the same third_party/... directory. Whether that is safe here is a version question
+# against the DEPS pins (gperf version:3@3.2.chromium.1, typescript, esbuild 0.28.2.chromium.2,
+# dawn go 1.26.6), so print what the image has instead of guessing it from a chain.
+# See workspace/research/ungoogled-conformance-audit.md F1 in the hub repo.
+for tool in gperf ninja tsc cmake; do
+  printf '%-14s %s\n' "$tool-version" "$("$tool" --version 2>&1 | head -1)"
+done
 # --- every cipd/gcs entry DEPS would have gclient fetched, present or not ---------------------------
 # ninja reports only the missing dependencies an action declares as inputs, one per chain (#103 gperf,
 # #104 esbuild, #105 llvm-libclang, #106 clang-format), and gn (#109) went further still: a tool an
