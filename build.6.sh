@@ -41,6 +41,12 @@ done
 [ "$(buildtools/linux64/gn --version)" = "$(out/Default/gn --version)" ] \
   || echo "WARNING: buildtools/linux64/gn and out/Default/gn are not the same gn - gn desc inside actions" \
          "and stage 5's gn gen would disagree about the same //.gn"
+# ... and shadow the agent's gn for the actions that call it as plain "gn" instead of resolving the DEPS
+# path. #147 showed what was waiting there: /usr/bin/gn, Debian's package at version 1000, against this
+# tree's pin gn_version = git_revision:4df39f484f1f49f5c7f6264adc88d27811cb7b00 (== 2616, what the
+# bootstrap built and stage 5 ran). Prepending a directory that contains only gn changes nothing else.
+export PATH="$PWD/buildtools/linux64:$PATH"
+echo "gn now resolves to: $(command -v gn) $(gn --version)"
 # The tint source generator (third_party/dawn/tools/generate-sources-gn.py) execs dawn's vendored go
 # binary itself, so that go inherits THIS shell's environment.  Left alone it writes its build and module
 # caches under $HOME, which is whatever the Jenkins agent happens to have, and it may reach for the

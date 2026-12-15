@@ -500,6 +500,7 @@ def nested(path, src):
 src = get('%s/%s/DEPS?format=TEXT' % (base_url, version))
 recursed = re.findall(r"'(src/[^']+)'", re.search(r'\nrecursedeps = \[(.*?)\]', src, re.S).group(1))
 found, info, problems, unreachable, notes = set(), {}, [], [], []
+dead_paths = set()       # recursedeps whose DEPS could not be read this run (private OR a 503 from googlesource)
 for path in recursed:
     try:
         deps = nested(path, src)
@@ -508,6 +509,7 @@ for path in recursed:
         # in the -lite tarball either, so their DEPS cannot add anything this build needs.  Recorded
         # rather than ignored so a new one is visible in the output.
         unreachable.append('%s (HTTP %s)' % (path, getattr(exc, 'code', type(exc).__name__)))
+        dead_paths.add(path)
         continue
     if deps is None:
         # Not every recursedeps entry has a DEPS file (openscreen/src has none at 159.0.8154.58), and a
@@ -531,6 +533,11 @@ for entry in sorted(found - set(HANDLED) - set(SKIPPED)):
     problems.append('%s: ACTIVE in its DEPS and neither installed by build.2.sh nor listed as skipped'
                     % entry)
 for entry in sorted((set(HANDLED) | set(SKIPPED)) - found):
+    # "not in found" only means "not ACTIVE in a DEPS we read". If that repo's DEPS could not be fetched
+    # this run (a 503 from googlesource does it, seen 2026-12-13 on src/third_party/webpagereplay) the
+    # entry is not stale - it was simply unseen - so do not fail a green pipeline over a transient error.
+    if entry.split(':', 1)[0] in dead_paths:
+        continue
     problems.append('%s: listed here but no longer ACTIVE in its DEPS - drop the entry' % entry)
 for entry, marker in HANDLED.items():
     if marker not in open(build2, encoding='utf-8').read():
@@ -586,7 +593,8 @@ for note in notes:
 for path in unreachable:
     # 401/403: internal repos (clank, ios_internal, optimization_guide/internal), which the -lite tarball
     # does not contain either.  404: the checkout simply has no DEPS file (openscreen/src at 159).
-    print('  note  %s: DEPS not reachable - private, or no DEPS file; nothing to fetch either way' % path)
+    print('  note  %s: DEPS not reachable - private, no DEPS file, or a transient 5xx; the "no longer '
+          'ACTIVE" check is skipped for it either way' % path)
 for entry in sorted(found & set(SKIPPED)):
     print('  skip %s: %s' % (entry, SKIPPED[entry]))
 if problems:
@@ -722,10 +730,17 @@ for entry, verdict in sorted(VERDICTS.items()):
     if marker and marker not in build2_text:
         problems.append('%s: verdict says installed but build.2.sh does not contain %r' % (entry, marker))
 # The one entry that is not a ninja input, so nothing else here would notice it missing: v8's metagen
-# resolves buildtools/linux64/gn by path and falls back to $PATH, which is Ungoogled-6 #109.
-if 'buildtools/linux64' in found and 'buildtools/linux64/gn' not in open(build6, encoding='utf-8').read():
-    problems.append('buildtools/linux64: build.6.sh no longer requires buildtools/linux64/gn, so actions '
-                    'would silently fall back to whatever gn the agent has (#109)')
+# resolves buildtools/linux64/gn by path and falls back to $PATH, which is Ungoogled-6 #109. #147 named
+# what was on $PATH: /usr/bin/gn, Debian gn 1000, while DEPS pins gn at 4df39f484f1f (= 2616).
+if 'buildtools/linux64' in found:
+    build6_text = open(build6, encoding='utf-8').read()
+    if 'buildtools/linux64/gn' not in build6_text:
+        problems.append('buildtools/linux64: build.6.sh no longer requires buildtools/linux64/gn, so actions '
+                        'would silently fall back to whatever gn the agent has (#109)')
+    if 'export PATH="$PWD/buildtools/linux64:$PATH"' not in build6_text:
+        problems.append('buildtools/linux64: build.6.sh no longer shadows $PATH with it, so an action that '
+                        'calls plain "gn" gets the agent gn (1000 on k8s-chrome-node, #147) instead of the '
+                        'DEPS-pinned one')
 # What deleted the directory in the first place. Every CONTINGENT_PATHS entry ends in '/' and
 # prune_dirs() empties the contents of that one directory, so the rule has to be matched as written:
 # rstrip('/') would let 'buildtools/linux64/' match 'buildtools/linux64-format' as well, and those are
